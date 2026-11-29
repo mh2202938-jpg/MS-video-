@@ -1,36 +1,161 @@
-# This is a basic workflow to help you get started with Actions
+name: Build MS Player Debug APK
 
-name: CI
-
-# Controls when the workflow will run
 on:
-  # Triggers the workflow on push or pull request events but only for the "main" branch
   push:
-    branches: [ "main" ]
+    branches:
+      - main
+      - master
   pull_request:
-    branches: [ "main" ]
-
-  # Allows you to run this workflow manually from the Actions tab
+    branches:
+      - main
+      - master
   workflow_dispatch:
 
-# A workflow run is made up of one or more jobs that can run sequentially or in parallel
 jobs:
-  # This workflow contains a single job called "build"
-  build:
-    # The type of runner that the job will run on
+  build-debug-apk:
+    name: Build & Upload Debug APK
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
-    # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
-      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
-      - uses: actions/checkout@v4
+      - name: Checkout Repository
+        uses: actions/checkout@v6
 
-      # Runs a single command using the runners shell
-      - name: Run a one-line script
-        run: echo Hello, world!
-
-      # Runs a set of commands using the runners shell
-      - name: Run a multi-line script
+      - name: Verify Android Project Files
         run: |
-          echo Add other actions to build,
-          echo test, and deploy your project.
+          for required in "settings.gradle.kts" "build.gradle.kts" "app/build.gradle.kts" "gradle/libs.versions.toml" "app/src/main/AndroidManifest.xml"; do
+            if [ ! -f "$required" ]; then
+              echo "::error::Missing required Android project file: $required"
+              exit 1
+            fi
+          done
+          echo "All core Android source and Gradle files are present."
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Configure Android SDK & Accept Licenses
+        shell: bash
+        run: |
+          set +o pipefail
+          SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "sdk.dir=$SDK_DIR" > local.properties
+          SDKMANAGER=$(command -v sdkmanager || find "$SDK_DIR" -name sdkmanager -type f 2>/dev/null | head -n 1)
+          if [ -n "$SDKMANAGER" ]; then
+            echo "Using sdkmanager at: $SDKMANAGER"
+            yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" --licenses > /dev/null 2>&1 || true
+            "$SDKMANAGER" --sdk_root="$SDK_DIR" --install \
+              "platform-tools" \
+              "build-tools;36.0.0" \
+              "platforms;android-36" || true
+            "$SDKMANAGER" --sdk_root="$SDK_DIR" --install "platforms;android-36.1" || true
+          else
+            echo "::warning::sdkmanager not found; relying on preinstalled SDK"
+          fi
+
+      - name: Prepare Debug Keystore & Env
+        shell: bash
+        run: |
+          rm -f debug.keystore
+          if [ -f debug.keystore.base64 ]; then
+            tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore || rm -f debug.keystore
+          fi
+          if [ ! -f debug.keystore ] || ! keytool -list -keystore debug.keystore -storepass android > /dev/null 2>&1; then
+            rm -f debug.keystore
+            keytool -genkeypair -v -keystore debug.keystore \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+            echo "Generated fresh valid debug.keystore"
+          else
+            echo "Verified decoded debug.keystore from debug.keystore.base64"
+          fi
+          if [ ! -f .env.example ]; then
+            touch .env.example
+          fi
+
+      - name: Set up Gradle 9.3.1
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.3.1'
+
+      - name: Build Debug APK
+        run: gradle :app:assembleDebug --no-daemon --stacktrace
+
+      - name: Verify Generated Debug APK
+        shell: bash
+        run: |
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$APK_PATH" ]; then
+            echo "::error::Expected Debug APK was NOT generated at $APK_PATH"
+            find app/build/outputs -maxdepth 4 -ls || true
+            exit 1
+          fi
+          APK_SIZE=$(stat -c%s "$APK_PATH")
+          if [ "$APK_SIZE" -lt 15000000 ]; then
+            echo "::error::Generated APK is unexpectedly small (${APK_SIZE} bytes); native libs may be missing"
+            exit 1
+          fi
+          mkdir -p dist dist/delta-update
+          cp -f "$APK_PATH" dist/MS-Player-debug.apk
+          ls -lh dist/MS-Player-debug.apk
+
+          for so in "lib/arm64-v8a/libvlc.so" "lib/armeabi-v7a/libvlc.so"; do
+            if ! unzip -l dist/MS-Player-debug.apk | grep -q "$so"; then
+              echo "::error::Missing required native library inside APK: $so"
+              exit 1
+            fi
+          done
+
+          APK_SHA256=$(sha256sum dist/MS-Player-debug.apk | awk '{print $1}')
+          echo "Debug APK SHA-256: $APK_SHA256"
+          echo "$APK_SHA256  MS-Player-debug.apk" > dist/MS-Player-debug.apk.sha256
+
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools"/* 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$BUILD_TOOLS" ] && [ -x "$BUILD_TOOLS/zipalign" ]; then
+            "$BUILD_TOOLS/zipalign" -c -v 4 dist/MS-Player-debug.apk | tail -n 3
+          fi
+          if [ -n "$BUILD_TOOLS" ] && [ -x "$BUILD_TOOLS/aapt2" ]; then
+            "$BUILD_TOOLS/aapt2" dump badging dist/MS-Player-debug.apk | head -n 4
+          fi
+          if [ -n "$BUILD_TOOLS" ] && [ -x "$BUILD_TOOLS/apksigner" ]; then
+            "$BUILD_TOOLS/apksigner" verify --print-certs dist/MS-Player-debug.apk
+          fi
+
+          if gradle :app:generateDeltaPatch -PnewApk=dist/MS-Player-debug.apk -ParchiveDir=release-archive -PoutDir=dist/delta-update --no-daemon; then
+            ls -lh dist/delta-update || true
+          else
+            echo "::warning::Skipping automatic delta patch step (provide previous APK in release-archive/ to generate .mspatch automatically)."
+          fi
+
+      - name: Upload Debug APK & Delta Release Package
+        uses: actions/upload-artifact@v7
+        with:
+          name: MS-Player-Debug-APK
+          path: |
+            dist/MS-Player-debug.apk
+            dist/MS-Player-debug.apk.sha256
+            dist/delta-update/
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish Direct APK to GitHub Releases
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          VER_NAME=$(grep -m1 'versionName' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+          VER_CODE=$(grep -m1 'versionCode' app/build.gradle.kts | grep -oE '[0-9]+' | head -n1)
+          TAG="v${VER_NAME:-2.9.1}-b${VER_CODE:-12}-${GITHUB_RUN_NUMBER}"
+          NOTES="MS Player v${VER_NAME} (versionCode ${VER_CODE}) direct Android APK build. Download MS-Player-debug.apk directly (no ZIP extraction required)."
+          gh release create "$TAG" dist/MS-Player-debug.apk dist/MS-Player-debug.apk.sha256 \
+            --title "MS Player v${VER_NAME} (Code ${VER_CODE})" \
+            --notes "$NOTES" \
+            --prerelease || echo "::warning::Could not publish GitHub Release (check repo workflow permissions); APK is still available in Actions Artifacts."
