@@ -1,0 +1,6 @@
+{
+  "name": "MS Player",
+  "description": "Fast, clean native Android video player for all phone memory videos and copied online stream links (MP4, MKV, HLS, DASH) with MX Player / VLC style controls.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

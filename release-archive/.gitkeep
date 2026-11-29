@@ -1,0 +1,2 @@
+# Stores archived MS Player release APKs, releases_archive.json, patch_history.json, and update_history.json
+# for automatic version-to-version Smart Delta Patch generation.
