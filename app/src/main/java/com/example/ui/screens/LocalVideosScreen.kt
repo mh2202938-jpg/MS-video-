@@ -73,12 +73,16 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
+import kotlinx.coroutines.flow.first
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -215,6 +219,7 @@ fun LocalVideosScreen(
     var showClearRecentConfirm by remember { mutableStateOf(false) }
     val isSelectionMode = selectedUris.isNotEmpty()
     val mainListState = rememberLazyListState()
+    val gridListState = rememberLazyListState()
 
     BackHandler(enabled = isSelectionMode || activePlaylistId != null || activeFolderName != null) {
         when {
@@ -239,6 +244,56 @@ fun LocalVideosScreen(
 
     val dateSections = remember(sortedVideos, sortOption) {
         if (sortOption == VideoSortOption.RECENT) groupVideosByDate(sortedVideos) else null
+    }
+
+    LaunchedEffect(currentPlayingUri, activeTab, activePlaylistId, activeFolderName, videoDisplayMode, sortedVideos.size) {
+        val targetUri = currentPlayingUri ?: return@LaunchedEffect
+        if (activeTab != 0 || activePlaylistId != null || activeFolderName != null) return@LaunchedEffect
+        if (videoDisplayMode == VideoDisplayMode.FOLDERS) return@LaunchedEffect
+
+        if (videoDisplayMode == VideoDisplayMode.GRID) {
+            val flatIdx = sortedVideos.indexOfFirst { it.uri == targetUri }
+            if (flatIdx < 0) return@LaunchedEffect
+            val rowIdx = flatIdx / 2
+            snapshotFlow { gridListState.layoutInfo.totalItemsCount > 0 }.first { it }
+            withFrameNanos { }
+            val visible = gridListState.layoutInfo.visibleItemsInfo.any { it.index == rowIdx }
+            if (!visible) {
+                gridListState.scrollToItem((rowIdx - 1).coerceAtLeast(0))
+            }
+        } else {
+            val targetLazyIdx = if (dateSections != null) {
+                var offset = 0
+                var found = -1
+                if (dateSections.today.isNotEmpty()) {
+                    offset += 1 // hdr_today
+                    val idxInGroup = dateSections.today.indexOfFirst { it.uri == targetUri }
+                    if (idxInGroup >= 0) found = offset + idxInGroup
+                    offset += dateSections.today.size
+                }
+                if (found < 0 && dateSections.yesterday.isNotEmpty()) {
+                    offset += 1 // hdr_yesterday
+                    val idxInGroup = dateSections.yesterday.indexOfFirst { it.uri == targetUri }
+                    if (idxInGroup >= 0) found = offset + idxInGroup
+                    offset += dateSections.yesterday.size
+                }
+                if (found < 0 && dateSections.earlier.isNotEmpty()) {
+                    offset += 1 // hdr_earlier
+                    val idxInGroup = dateSections.earlier.indexOfFirst { it.uri == targetUri }
+                    if (idxInGroup >= 0) found = offset + idxInGroup
+                }
+                found
+            } else {
+                sortedVideos.indexOfFirst { it.uri == targetUri }
+            }
+            if (targetLazyIdx < 0) return@LaunchedEffect
+            snapshotFlow { mainListState.layoutInfo.totalItemsCount > 0 }.first { it }
+            withFrameNanos { }
+            val visible = mainListState.layoutInfo.visibleItemsInfo.any { it.key == targetUri }
+            if (!visible) {
+                mainListState.scrollToItem((targetLazyIdx - 1).coerceAtLeast(0))
+            }
+        }
     }
 
     val favoriteVideos = remember(sortedVideos) {
@@ -922,6 +977,7 @@ fun LocalVideosScreen(
             } else if (videoDisplayMode == VideoDisplayMode.GRID) {
                 val gridRows = remember(sortedVideos) { sortedVideos.chunked(2) }
                 LazyColumn(
+                    state = gridListState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)

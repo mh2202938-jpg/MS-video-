@@ -39,9 +39,9 @@ class AiSubtitleAndStreamingTest {
     }
 
     @Test
-    fun voiceAiMode_isLiveAndLiveAudioCaptureBuffer_capturesAndExtractsMono16kPcm() {
-        assertEquals("Voice AI", com.example.ai.AiSubtitleMode.AI_TRANSLATE.label)
-        assertFalse(com.example.ai.AiSubtitleMode.AI_TRANSLATE.description.contains("Coming Soon", ignoreCase = true))
+    fun aiTranslateMode_isComingSoonAndLiveAudioCaptureBuffer_capturesAndExtractsMono16kPcm() {
+        assertEquals("AI Translate", com.example.ai.AiSubtitleMode.AI_TRANSLATE.label)
+        assertTrue(com.example.ai.AiSubtitleMode.AI_TRANSLATE.description.contains("Coming Soon", ignoreCase = true))
 
         val uri = "https://stream.example.com/live/playlist.m3u8"
         com.example.player.LiveAudioCaptureBuffer.setSession(uri, enabled = true)

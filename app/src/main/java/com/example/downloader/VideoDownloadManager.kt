@@ -27,7 +27,9 @@ import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.effect.Presentation
+import androidx.media3.transformer.AudioEncoderSettings
 import androidx.media3.transformer.Composition
+import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.Effects
 import androidx.media3.transformer.ExportException
@@ -94,6 +96,7 @@ data class ActiveVideoDownload(
     val qualityLabel: String? = null,
     val targetTranscodeHeight: Int? = null,
     val isAudioOnly: Boolean = false,
+    val targetAudioBitrateKbps: Int? = null,
     val statusDetail: String? = null
 ) {
     val progressFraction: Float
@@ -311,25 +314,105 @@ class VideoDownloadManager(
                     }.awaitAll()
                 }
 
-                // Pick smallest server stream as audio source when available for faster extraction!
-                val audioSourceOpt = probedOptions.lastOrNull() ?: probedOptions.first()
-                val alreadyAudio = guessExtension(audioSourceOpt.mediaUrl) in DIRECT_AUDIO_EXTENSIONS
-                val audioOption = DownloadQualityOption(
-                    id = "opt_audio_m4a",
-                    label = if (alreadyAudio) "Direct Audio (${guessExtension(audioSourceOpt.mediaUrl).uppercase(Locale.US)})" else "Audio Only (M4A)",
-                    resolutionHeight = 0,
-                    mediaUrl = audioSourceOpt.mediaUrl,
-                    referer = audioSourceOpt.referer ?: resolved.referer ?: customReferer,
-                    mimeType = if (alreadyAudio) guessMimeFromExt(guessExtension(audioSourceOpt.mediaUrl)) else "audio/mp4",
-                    fileSizeBytes = if (alreadyAudio) audioSourceOpt.fileSizeBytes else -1L,
-                    badge = "AUDIO",
-                    isDirectServerVariant = alreadyAudio,
-                    targetTranscodeHeight = null,
-                    isAudioOnly = true
-                )
+                // Build Audio Quality tiers (320 kbps High, 192 kbps Standard, 128 kbps Data Saver)
+                val highAudioSource = probedOptions.first()
+                val lowAudioSource = probedOptions.lastOrNull() ?: probedOptions.first()
+                val alreadyAudio = guessExtension(lowAudioSource.mediaUrl) in DIRECT_AUDIO_EXTENSIONS
+                val audioOptions = if (alreadyAudio) {
+                    val extLabel = guessExtension(lowAudioSource.mediaUrl).uppercase(Locale.US)
+                    listOf(
+                        DownloadQualityOption(
+                            id = "opt_audio_original",
+                            label = "Direct Audio ($extLabel) • Original",
+                            resolutionHeight = 0,
+                            mediaUrl = lowAudioSource.mediaUrl,
+                            referer = lowAudioSource.referer ?: resolved.referer ?: customReferer,
+                            mimeType = guessMimeFromExt(guessExtension(lowAudioSource.mediaUrl)),
+                            fileSizeBytes = lowAudioSource.fileSizeBytes,
+                            bitrateKbps = 320,
+                            badge = "ORIGINAL AUDIO",
+                            isDirectServerVariant = true,
+                            targetTranscodeHeight = null,
+                            isAudioOnly = true
+                        ),
+                        DownloadQualityOption(
+                            id = "opt_audio_192",
+                            label = "Audio Standard (192 kbps)",
+                            resolutionHeight = 0,
+                            mediaUrl = lowAudioSource.mediaUrl,
+                            referer = lowAudioSource.referer ?: resolved.referer ?: customReferer,
+                            mimeType = "audio/mp4",
+                            fileSizeBytes = -1L,
+                            bitrateKbps = 192,
+                            badge = "192 KBPS",
+                            isDirectServerVariant = false,
+                            targetTranscodeHeight = null,
+                            isAudioOnly = true
+                        ),
+                        DownloadQualityOption(
+                            id = "opt_audio_128",
+                            label = "Audio Saver (128 kbps)",
+                            resolutionHeight = 0,
+                            mediaUrl = lowAudioSource.mediaUrl,
+                            referer = lowAudioSource.referer ?: resolved.referer ?: customReferer,
+                            mimeType = "audio/mp4",
+                            fileSizeBytes = -1L,
+                            bitrateKbps = 128,
+                            badge = "128 KBPS",
+                            isDirectServerVariant = false,
+                            targetTranscodeHeight = null,
+                            isAudioOnly = true
+                        )
+                    )
+                } else {
+                    listOf(
+                        DownloadQualityOption(
+                            id = "opt_audio_320",
+                            label = "Audio High (320 kbps)",
+                            resolutionHeight = 0,
+                            mediaUrl = highAudioSource.mediaUrl,
+                            referer = highAudioSource.referer ?: resolved.referer ?: customReferer,
+                            mimeType = "audio/mp4",
+                            fileSizeBytes = -1L,
+                            bitrateKbps = 320,
+                            badge = "320 KBPS",
+                            isDirectServerVariant = false,
+                            targetTranscodeHeight = null,
+                            isAudioOnly = true
+                        ),
+                        DownloadQualityOption(
+                            id = "opt_audio_192",
+                            label = "Audio Standard (192 kbps)",
+                            resolutionHeight = 0,
+                            mediaUrl = lowAudioSource.mediaUrl,
+                            referer = lowAudioSource.referer ?: resolved.referer ?: customReferer,
+                            mimeType = "audio/mp4",
+                            fileSizeBytes = -1L,
+                            bitrateKbps = 192,
+                            badge = "192 KBPS",
+                            isDirectServerVariant = false,
+                            targetTranscodeHeight = null,
+                            isAudioOnly = true
+                        ),
+                        DownloadQualityOption(
+                            id = "opt_audio_128",
+                            label = "Audio Data Saver (128 kbps)",
+                            resolutionHeight = 0,
+                            mediaUrl = lowAudioSource.mediaUrl,
+                            referer = lowAudioSource.referer ?: resolved.referer ?: customReferer,
+                            mimeType = "audio/mp4",
+                            fileSizeBytes = -1L,
+                            bitrateKbps = 128,
+                            badge = "128 KBPS",
+                            isDirectServerVariant = false,
+                            targetTranscodeHeight = null,
+                            isAudioOnly = true
+                        )
+                    )
+                }
 
                 val finalOptions = if (probedOptions.size >= 2) {
-                    probedOptions + audioOption
+                    probedOptions + audioOptions
                 } else {
                     val orig = probedOptions.first()
                     val sourceH = orig.resolutionHeight
@@ -355,7 +438,7 @@ class VideoDownloadManager(
                                 )
                             }
                         }
-                        add(audioOption)
+                        addAll(audioOptions)
                     }
                 }
 
@@ -375,7 +458,8 @@ class VideoDownloadManager(
         referer: String? = null,
         qualityLabel: String? = null,
         targetTranscodeHeight: Int? = null,
-        isAudioOnly: Boolean = false
+        isAudioOnly: Boolean = false,
+        targetAudioBitrateKbps: Int? = null
     ): Result<String> {
         val eligibility = checkDownloadEligibility(rawUrl)
         if (!eligibility.canDownload) {
@@ -384,10 +468,16 @@ class VideoDownloadManager(
         val normalized = VideoUrlNormalizer.extractAndNormalize(rawUrl)
             ?: return Result.failure(IllegalArgumentException("Invalid video URL"))
 
+        val resolvedAudioKbps = targetAudioBitrateKbps ?: if (isAudioOnly && qualityLabel != null) {
+            Regex("(\\d{2,3})\\s*kbps", RegexOption.IGNORE_CASE)
+                .find(qualityLabel)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        } else null
+
         val id = "dl_${UUID.randomUUID().toString().replace("-", "").take(12)}"
         val urlExt = guessExtension(normalized.playableUrl)
         val ext = when {
-            isAudioOnly && urlExt in DIRECT_AUDIO_EXTENSIONS -> urlExt
+            isAudioOnly && urlExt in DIRECT_AUDIO_EXTENSIONS && resolvedAudioKbps == null -> urlExt
+            isAudioOnly && urlExt in DIRECT_AUDIO_EXTENSIONS && qualityLabel?.contains("Original", ignoreCase = true) == true -> urlExt
             isAudioOnly -> "m4a"
             targetTranscodeHeight != null -> "mp4"
             else -> urlExt
@@ -403,7 +493,8 @@ class VideoDownloadManager(
         }
         val taggedName = when {
             isAudioOnly -> {
-                if (strippedStem.contains("Audio", ignoreCase = true)) "$strippedStem.$ext" else "${strippedStem}_Audio.$ext"
+                val kbpsSuffix = resolvedAudioKbps?.let { "_${it}kbps" }.orEmpty()
+                if (strippedStem.contains("Audio", ignoreCase = true)) "$strippedStem$kbpsSuffix.$ext" else "${strippedStem}_Audio$kbpsSuffix.$ext"
             }
             targetTranscodeHeight != null && !rawName.contains("${targetTranscodeHeight}p", ignoreCase = true) -> {
                 "${strippedStem}_${targetTranscodeHeight}p.$ext"
@@ -421,9 +512,10 @@ class VideoDownloadManager(
             mimeType = guessMimeFromExt(ext),
             status = DownloadStatus.QUEUED,
             tempFilePath = tempFile.absolutePath,
-            qualityLabel = qualityLabel?.takeIf { it.isNotBlank() } ?: if (isAudioOnly) "Audio Only (M4A)" else null,
+            qualityLabel = qualityLabel?.takeIf { it.isNotBlank() } ?: if (isAudioOnly) "Audio High (320 kbps)" else null,
             targetTranscodeHeight = if (isAudioOnly) null else targetTranscodeHeight,
-            isAudioOnly = isAudioOnly
+            isAudioOnly = isAudioOnly,
+            targetAudioBitrateKbps = if (isAudioOnly) resolvedAudioKbps else null
         )
         _downloads.update { listOf(item) + it }
         launchDownloadJob(id)
@@ -653,16 +745,18 @@ class VideoDownloadManager(
                 if (finalItem.isAudioOnly) {
                     val alreadyAudioStream = finalItem.mimeType.startsWith("audio/") ||
                         guessExtension(probe.finalUrl) in DIRECT_AUDIO_EXTENSIONS
-                    if (!alreadyAudioStream) {
+                    val needsBitrateTranscode = finalItem.targetAudioBitrateKbps in 64..256
+                    if (!alreadyAudioStream || needsBitrateTranscode) {
+                        val kbpsLabel = finalItem.targetAudioBitrateKbps?.let { "${it} kbps " }.orEmpty()
                         updateItem(id) {
                             it.copy(
                                 speedBytesPerSec = 0L,
-                                statusDetail = "Extracting clean M4A audio..."
+                                statusDetail = "Extracting ${kbpsLabel}M4A audio..."
                             )
                         }
                         val srcForExtract = prepareNamedSourceFile()
                         val outM4a = File(stagingDir, "${id}_audio.m4a")
-                        val ok = extractAudioFromDownloadedFile(srcForExtract, outM4a)
+                        val ok = extractAudioFromDownloadedFile(srcForExtract, outM4a, finalItem.targetAudioBitrateKbps)
                         if (ok && outM4a.exists() && outM4a.length() > 1024L) {
                             transformedFile = outM4a
                             fileToCommit = outM4a
@@ -1128,7 +1222,8 @@ class VideoDownloadManager(
     @OptIn(UnstableApi::class)
     private suspend fun extractAudioFromDownloadedFile(
         inputFile: File,
-        outputFile: File
+        outputFile: File,
+        targetBitrateKbps: Int? = null
     ): Boolean {
         val transformerOk = suspendCancellableCoroutine<Boolean> { cont ->
             val mainHandler = Handler(Looper.getMainLooper())
@@ -1140,7 +1235,7 @@ class VideoDownloadManager(
                         .setRemoveVideo(true)
                         .build()
 
-                    val transformer = Transformer.Builder(context.applicationContext)
+                    val transformerBuilder = Transformer.Builder(context.applicationContext)
                         .addListener(object : Transformer.Listener {
                             override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                                 if (cont.isActive) cont.resume(true)
@@ -1154,7 +1249,17 @@ class VideoDownloadManager(
                                 if (cont.isActive) cont.resume(false)
                             }
                         })
-                        .build()
+                    if (targetBitrateKbps != null && targetBitrateKbps in 64..320) {
+                        val encoderFactory = DefaultEncoderFactory.Builder(context.applicationContext)
+                            .setRequestedAudioEncoderSettings(
+                                AudioEncoderSettings.Builder()
+                                    .setBitrate(targetBitrateKbps * 1000)
+                                    .build()
+                            )
+                            .build()
+                        transformerBuilder.setEncoderFactory(encoderFactory)
+                    }
+                    val transformer = transformerBuilder.build()
 
                     cont.invokeOnCancellation {
                         mainHandler.post {

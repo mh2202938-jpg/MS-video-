@@ -189,7 +189,8 @@ fun MsPlayerApp(
     onOpenAppSettings: () -> Unit,
     onRequestPip: () -> Unit,
     onActivePlayerRouteChanged: (Boolean) -> Unit,
-    onSecureScreenChanged: (Boolean) -> Unit
+    onSecureScreenChanged: (Boolean) -> Unit,
+    onPipSourceRectChanged: (android.graphics.Rect) -> Unit = {}
 ) {
     val context = LocalContext.current
     val navController = rememberNavController()
@@ -1210,7 +1211,8 @@ fun MsPlayerApp(
                                     onSetRepeatMode = viewModel::setRepeatMode,
                                     onToggleShuffleMode = viewModel::toggleShuffleMode,
                                     onQuickSetSleepTimer = viewModel::quickSetSleepGuardTimer,
-                                    onStreamingQualityCapChange = viewModel::setStreamingQualityCap
+                                    onStreamingQualityCapChange = viewModel::setStreamingQualityCap,
+                                    onPipSourceRectChanged = onPipSourceRectChanged
                                 )
                             }
                         }

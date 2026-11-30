@@ -6,6 +6,7 @@ import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.media.AudioManager
 import android.os.Build
+import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -42,11 +43,17 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentHeight
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -148,6 +155,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -157,6 +165,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -168,12 +178,15 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -186,6 +199,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
@@ -233,6 +247,7 @@ import com.example.ui.theme.SyncEmerald
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.util.Locale
 import kotlin.math.abs
@@ -309,7 +324,8 @@ fun VideoPlayerScreen(
     onSetRepeatMode: (Int) -> Unit = {},
     onToggleShuffleMode: () -> Unit = {},
     onQuickSetSleepTimer: (Int) -> Unit = {},
-    onStreamingQualityCapChange: (StreamingQualityCap) -> Unit = {}
+    onStreamingQualityCapChange: (StreamingQualityCap) -> Unit = {},
+    onPipSourceRectChanged: (android.graphics.Rect) -> Unit = {}
 ) {
     val context = LocalContext.current
     val configuration = LocalConfiguration.current
@@ -355,6 +371,7 @@ fun VideoPlayerScreen(
     var showBreakReminderDialog by remember { mutableStateOf(false) }
     var breakReminderAdviceIndex by remember { mutableIntStateOf(0) }
 
+    var showVoiceTranslateComingSoon by remember { mutableStateOf(false) }
     var ambientGlowEnabled by remember { mutableStateOf(false) }
     var downloadSheetTitle by remember(playbackState.currentUri) { mutableStateOf(playbackState.title) }
     var isProbingDownloadQualities by remember { mutableStateOf(false) }
@@ -890,7 +907,7 @@ fun VideoPlayerScreen(
                     val holdCancelSlopPx = with(density) { 18.dp.toPx() }.coerceAtLeast(touchSlop * 1.6f)
                     val longPressJob: Job? = if (!latestIsLocked) {
                         scope.launch {
-                            delay(1300L)
+                            delay(1000L)
                             if (!hadDrag && !hadTwoFingers && !latestIsLocked) {
                                 isLongPressSpeedActive = true
                                 hadDrag = true
@@ -1227,6 +1244,8 @@ fun VideoPlayerScreen(
                 AndroidView(
                     factory = { ctx ->
                         org.videolan.libvlc.util.VLCVideoLayout(ctx).apply {
+                            setBackgroundColor(android.graphics.Color.BLACK)
+                            alpha = 1f
                             keepScreenOn = true
                             isClickable = false
                             isLongClickable = false
@@ -1242,69 +1261,126 @@ fun VideoPlayerScreen(
                         }
                     },
                     update = { view ->
+                        view.alpha = 1f
                         mountedVlcLayout = view
                         PlayerManager.attachVlcVideoLayout(view)
                         view.keepScreenOn = !(sleepGuardState.isSleepGuardLocked && sleepGuardState.dimScreenOnPause)
                     },
                     modifier = Modifier
                         .fillMaxSize()
-                        .graphicsLayer {
-                            scaleX = videoZoomScale
-                            scaleY = videoZoomScale
-                            translationX = videoPanX
-                            translationY = videoPanY
+                        .onGloballyPositioned { coords ->
+                            if (!isInPipMode) {
+                                val b = coords.boundsInWindow()
+                                val rect = android.graphics.Rect(
+                                    b.left.toInt(),
+                                    b.top.toInt(),
+                                    b.right.toInt(),
+                                    b.bottom.toInt()
+                                )
+                                if (!rect.isEmpty) onPipSourceRectChanged(rect)
+                            }
                         }
-                )
-            } else {
-                AndroidView(
-                    factory = { ctx ->
-                        PlayerView(ctx).apply {
-                            player = exoPlayer
-                            useController = false
-                            keepScreenOn = true
-                            isClickable = false
-                            isLongClickable = false
-                            isFocusable = false
-                            isFocusableInTouchMode = false
-                            subtitleView?.visibility = android.view.View.GONE
-                            layoutParams = ViewGroup.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT
-                            )
-                        }
-                    },
-                    update = { view ->
-                        if (view.player != exoPlayer) view.player = exoPlayer
-                        view.resizeMode = resizeMode
-                        view.keepScreenOn = !(sleepGuardState.isSleepGuardLocked && sleepGuardState.dimScreenOnPause)
-                        val showNativeBitmapSubtitles = !aiSubtitleState.enabled &&
-                            playbackState.subtitlesEnabled &&
-                            !playbackState.useExternalSubtitle &&
-                            playbackState.extractedEmbeddedSubtitleTrack == null &&
-                            playbackState.liveEmbeddedCues.isEmpty() &&
-                            playbackState.embeddedSubtitleTracks.any { it.isSelected }
-                        view.subtitleView?.visibility = if (showNativeBitmapSubtitles) {
-                            android.view.View.VISIBLE
-                        } else {
-                            android.view.View.GONE
-                        }
-                    },
-                    modifier = Modifier
-                        .align(Alignment.Center)
                         .then(
-                            if (forcedAspectRatio != null) {
-                                Modifier.aspectRatio(forcedAspectRatio)
+                            if (isInPipMode) {
+                                Modifier
                             } else {
-                                Modifier.fillMaxSize()
+                                Modifier.graphicsLayer {
+                                    scaleX = videoZoomScale
+                                    scaleY = videoZoomScale
+                                    translationX = videoPanX
+                                    translationY = videoPanY
+                                }
                             }
                         )
-                        .graphicsLayer {
-                            scaleX = videoZoomScale
-                            scaleY = videoZoomScale
-                            translationX = videoPanX
-                            translationY = videoPanY
-                        }
                 )
+            } else {
+                // Fullscreen keeps SurfaceView for direct 4K/HDR hardware overlay; PiP switches to opaque
+                // TextureView so background launcher icons/apps can never bleed through a SurfaceView hole.
+                key(isInPipMode) {
+                    AndroidView(
+                        factory = { ctx ->
+                            val createdView = if (isInPipMode) {
+                                (LayoutInflater.from(ctx).inflate(
+                                    com.example.R.layout.ms_pip_texture_player_view,
+                                    null,
+                                    false
+                                ) as PlayerView)
+                            } else {
+                                PlayerView(ctx)
+                            }
+                            createdView.apply {
+                                player = exoPlayer
+                                useController = false
+                                keepScreenOn = true
+                                isClickable = false
+                                isLongClickable = false
+                                isFocusable = false
+                                isFocusableInTouchMode = false
+                                alpha = 1f
+                                setBackgroundColor(android.graphics.Color.BLACK)
+                                setShutterBackgroundColor(android.graphics.Color.BLACK)
+                                subtitleView?.visibility = android.view.View.GONE
+                                layoutParams = ViewGroup.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT
+                                )
+                            }
+                        },
+                        update = { view ->
+                            view.alpha = 1f
+                            if (view.player !== exoPlayer) view.player = exoPlayer
+                            view.resizeMode = resizeMode
+                            view.keepScreenOn = !(sleepGuardState.isSleepGuardLocked && sleepGuardState.dimScreenOnPause)
+                            val showNativeBitmapSubtitles = !aiSubtitleState.enabled &&
+                                playbackState.subtitlesEnabled &&
+                                !playbackState.useExternalSubtitle &&
+                                playbackState.extractedEmbeddedSubtitleTrack == null &&
+                                playbackState.liveEmbeddedCues.isEmpty() &&
+                                playbackState.embeddedSubtitleTracks.any { it.isSelected }
+                            view.subtitleView?.visibility = if (showNativeBitmapSubtitles) {
+                                android.view.View.VISIBLE
+                            } else {
+                                android.view.View.GONE
+                            }
+                        },
+                        onRelease = { view ->
+                            view.player = null
+                        },
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .then(
+                                if (!isInPipMode && forcedAspectRatio != null) {
+                                    Modifier.aspectRatio(forcedAspectRatio)
+                                } else {
+                                    Modifier.fillMaxSize()
+                                }
+                            )
+                            .onGloballyPositioned { coords ->
+                                if (!isInPipMode) {
+                                    val b = coords.boundsInWindow()
+                                    val rect = android.graphics.Rect(
+                                        b.left.toInt(),
+                                        b.top.toInt(),
+                                        b.right.toInt(),
+                                        b.bottom.toInt()
+                                    )
+                                    if (!rect.isEmpty) onPipSourceRectChanged(rect)
+                                }
+                            }
+                            .then(
+                                if (isInPipMode) {
+                                    Modifier
+                                } else {
+                                    Modifier.graphicsLayer {
+                                        scaleX = videoZoomScale
+                                        scaleY = videoZoomScale
+                                        translationX = videoPanX
+                                        translationY = videoPanY
+                                    }
+                                }
+                            )
+                    )
+                }
             }
         } else {
             // Sleek Dark Video-to-Audio Listening View (video track disabled via Media3 TrackSelector)
@@ -2201,8 +2277,8 @@ fun VideoPlayerScreen(
                                 Text(playbackState.aspectRatioMode.label, color = Color.White, fontSize = 12.sp)
                             }
 
-                            // Live Stream Quality Selector (Auto / 1080p / 720p / 480p / 360p)
-                            if (playbackState.isOnline || playbackState.videoQualityTracks.size > 1) {
+                            // Live Stream Quality Selector (only shown during online streaming)
+                            if (playbackState.isOnline) {
                                 val selectedTrack = playbackState.videoQualityTracks.firstOrNull { it.isSelected }
                                 val qualityPillText = when {
                                     playbackState.isAutoVideoQuality -> "Auto"
@@ -2473,10 +2549,25 @@ fun VideoPlayerScreen(
             onDismissRequest = closeOrReturnSheet,
             properties = DialogProperties(usePlatformDefaultWidth = false)
         ) {
+            val isMoreMenu = activeSheet == PlayerSheetType.MORE_MENU
+            val isCornerMiniMenu = isMoreMenu && !sheetFullScreen
+            val dialogView = LocalView.current
+            LaunchedEffect(isCornerMiniMenu, sheetFullScreen) {
+                runCatching {
+                    val dialogWindow = (dialogView.parent as? DialogWindowProvider)?.window
+                    dialogWindow?.setDimAmount(if (isCornerMiniMenu) 0f else if (sheetFullScreen) 0.72f else 0.45f)
+                }
+            }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = if (sheetFullScreen) 0.92f else 0.56f))
+                    .background(
+                        when {
+                            sheetFullScreen -> Color.Black.copy(alpha = 0.92f)
+                            isCornerMiniMenu -> Color.Black.copy(alpha = 0.04f)
+                            else -> Color.Black.copy(alpha = 0.56f)
+                        }
+                    )
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
@@ -2485,27 +2576,42 @@ fun VideoPlayerScreen(
                             closeOrReturnSheet()
                         }
                     },
-                contentAlignment = if (sheetFullScreen) Alignment.Center else Alignment.BottomCenter
+                contentAlignment = when {
+                    sheetFullScreen -> Alignment.Center
+                    isCornerMiniMenu -> Alignment.BottomEnd
+                    else -> Alignment.BottomCenter
+                }
             ) {
-                val isMoreMenu = activeSheet == PlayerSheetType.MORE_MENU
                 Surface(
-                    shape = if (sheetFullScreen) RoundedCornerShape(0.dp) else RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp, bottomStart = 18.dp, bottomEnd = 18.dp),
-                    color = if (isMoreMenu) Color(0xFF0B0B0E) else MaterialTheme.colorScheme.surfaceContainer,
+                    shape = when {
+                        sheetFullScreen -> RoundedCornerShape(0.dp)
+                        isCornerMiniMenu -> RoundedCornerShape(16.dp)
+                        else -> RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp, bottomStart = 18.dp, bottomEnd = 18.dp)
+                    },
+                    color = if (isMoreMenu) Color(0xEB0B0B10) else MaterialTheme.colorScheme.surfaceContainer,
                     modifier = Modifier
                         .then(
-                            if (sheetFullScreen) {
-                                Modifier.fillMaxSize()
-                            } else {
-                                Modifier
+                            when {
+                                sheetFullScreen -> Modifier.fillMaxSize()
+                                isCornerMiniMenu -> Modifier
+                                    .padding(end = 10.dp, bottom = 10.dp)
+                                    .widthIn(min = 212.dp, max = 248.dp)
+                                    .wrapContentHeight()
+                                    .heightIn(max = 264.dp)
+                                else -> Modifier
                                     .fillMaxWidth()
                                     .padding(horizontal = 12.dp, vertical = 12.dp)
-                                    .height(if (isMoreMenu) 445.dp else 390.dp)
+                                    .height(390.dp)
                             }
                         )
                         .border(
                             width = 1.dp,
-                            color = if (isMoreMenu) Color.White.copy(alpha = 0.08f) else NeonViolet.copy(alpha = 0.45f),
-                            shape = if (sheetFullScreen) RoundedCornerShape(0.dp) else RoundedCornerShape(22.dp)
+                            color = if (isMoreMenu) Color.White.copy(alpha = 0.14f) else NeonViolet.copy(alpha = 0.45f),
+                            shape = when {
+                                sheetFullScreen -> RoundedCornerShape(0.dp)
+                                isCornerMiniMenu -> RoundedCornerShape(16.dp)
+                                else -> RoundedCornerShape(22.dp)
+                            }
                         )
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
@@ -2516,8 +2622,11 @@ fun VideoPlayerScreen(
                 ) {
                     Column(
                         modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                            .then(if (isCornerMiniMenu) Modifier.fillMaxWidth() else Modifier.fillMaxSize())
+                            .padding(
+                                horizontal = if (isCornerMiniMenu) 10.dp else 16.dp,
+                                vertical = if (isCornerMiniMenu) 8.dp else 12.dp
+                            )
                     ) {
                         // Compact Header with Title, Expand/Collapse Full-Screen toggle, and explicit Close (X)
                         Row(
@@ -2556,7 +2665,7 @@ fun VideoPlayerScreen(
                             }
                             Text(
                                 text = sheetTitle,
-                                style = MaterialTheme.typography.titleMedium,
+                                style = if (isCornerMiniMenu) MaterialTheme.typography.labelLarge else MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.Bold,
                                 color = if (isMoreMenu) Color.White else MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.weight(1f)
@@ -2564,36 +2673,165 @@ fun VideoPlayerScreen(
                             IconButton(
                                 onClick = { sheetFullScreen = !sheetFullScreen },
                                 modifier = Modifier
-                                    .size(36.dp)
+                                    .size(if (isCornerMiniMenu) 26.dp else 36.dp)
                                     .testTag("player_sheet_fullscreen_toggle")
                             ) {
                                 Icon(
                                     imageVector = if (sheetFullScreen) Icons.Filled.CloseFullscreen else Icons.Filled.OpenInFull,
                                     contentDescription = if (sheetFullScreen) "Compact view" else "Full screen",
                                     tint = CyberCyan,
-                                    modifier = Modifier.size(18.dp)
+                                    modifier = Modifier.size(if (isCornerMiniMenu) 14.dp else 18.dp)
                                 )
                             }
                             IconButton(
                                 onClick = closeOrReturnSheet,
                                 modifier = Modifier
-                                    .size(36.dp)
+                                    .size(if (isCornerMiniMenu) 26.dp else 36.dp)
                                     .testTag("player_sheet_close_x")
                             ) {
                                 Icon(
                                     imageVector = Icons.Filled.Close,
                                     contentDescription = "Close",
-                                    tint = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.size(20.dp)
+                                    tint = if (isMoreMenu) Color.White else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(if (isCornerMiniMenu) 15.dp else 20.dp)
                                 )
                             }
                         }
 
                         HorizontalDivider(
-                            modifier = Modifier.padding(vertical = 6.dp),
+                            modifier = Modifier.padding(vertical = if (isCornerMiniMenu) 4.dp else 6.dp),
                             color = MaterialTheme.colorScheme.outlineVariant
                         )
 
+                        if (activeSheet == PlayerSheetType.VIDEO_LIST) {
+                            val qItems = remember(playbackState.currentUri, playbackState.queueSize, playbackState.queueIndex) {
+                                PlayerManager.getVideoQueue()
+                            }
+                            val activeIdx = remember(qItems, playbackState.queueIndex, playbackState.currentUri) {
+                                val byUri = playbackState.currentUri?.let { cur ->
+                                    qItems.indexOfFirst { it.uri == cur }
+                                } ?: -1
+                                when {
+                                    byUri >= 0 -> byUri
+                                    playbackState.queueIndex in qItems.indices -> playbackState.queueIndex
+                                    else -> 0
+                                }
+                            }
+                            val targetScrollIdx = (activeIdx - 1).coerceAtLeast(0)
+                            val videoListState = rememberLazyListState(
+                                initialFirstVisibleItemIndex = targetScrollIdx
+                            )
+                            LaunchedEffect(activeSheet, activeIdx, qItems.size, sheetFullScreen) {
+                                if (activeSheet == PlayerSheetType.VIDEO_LIST && qItems.isNotEmpty()) {
+                                    snapshotFlow {
+                                        videoListState.layoutInfo.totalItemsCount > 0 &&
+                                            videoListState.layoutInfo.viewportSize.height > 0
+                                    }.first { it }
+                                    withFrameNanos { }
+                                    videoListState.scrollToItem(targetScrollIdx, 0)
+                                }
+                            }
+                            if (qItems.isEmpty()) {
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxWidth()
+                                        .padding(bottom = 12.dp)
+                                ) {
+                                    Text(
+                                        text = "No queued videos available.",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            } else {
+                                LazyColumn(
+                                    state = videoListState,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxWidth()
+                                        .padding(bottom = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    itemsIndexed(
+                                        items = qItems,
+                                        key = { idx, item -> "${idx}_${item.uri}" }
+                                    ) { idx, item ->
+                                        val isCurrent = idx == activeIdx
+                                        val displayTitle = remember(item.title) {
+                                            VideoTitleFormatter.parse(item.title).displayTitle
+                                        }
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = if (isCurrent) NeonViolet.copy(alpha = 0.28f) else MaterialTheme.colorScheme.surfaceContainerHigh,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .border(
+                                                    width = if (isCurrent) 1.5.dp else 0.8.dp,
+                                                    color = if (isCurrent) CyberCyan else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
+                                                    shape = RoundedCornerShape(12.dp)
+                                                )
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .clickable {
+                                                    activeSheet = PlayerSheetType.NONE
+                                                    sheetFullScreen = false
+                                                    if (!isCurrent) {
+                                                        onPlayQueueItem(idx)
+                                                    }
+                                                }
+                                                .testTag("player_queue_item_$idx")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                            ) {
+                                                Text(
+                                                    text = "${idx + 1}",
+                                                    fontFamily = MonoFontFamily,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = if (isCurrent) CyberCyan else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    fontSize = 13.sp
+                                                )
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(
+                                                        text = displayTitle,
+                                                        style = MaterialTheme.typography.bodyMedium,
+                                                        fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                                                        color = if (isCurrent) CyberCyan else MaterialTheme.colorScheme.onSurface,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                    val metaParts = buildList {
+                                                        if (isCurrent) add("Now Playing")
+                                                        if (item.durationMs > 0L) add(SubtitleSyncEngine.formatTimestamp(item.durationMs))
+                                                        val sz = formatFileSize(item.sizeBytes)
+                                                        if (sz.isNotBlank()) add(sz)
+                                                    }.joinToString(" • ")
+                                                    if (metaParts.isNotBlank()) {
+                                                        Text(
+                                                            text = metaParts,
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = if (isCurrent) CyberCyan.copy(alpha = 0.9f) else MaterialTheme.colorScheme.onSurfaceVariant
+                                                        )
+                                                    }
+                                                }
+                                                if (isCurrent) {
+                                                    Icon(
+                                                        imageVector = Icons.Filled.PlayArrow,
+                                                        contentDescription = "Playing",
+                                                        tint = CyberCyan,
+                                                        modifier = Modifier.size(20.dp)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
                         Column(
                             modifier = Modifier
                                 .weight(1f)
@@ -2666,19 +2904,27 @@ fun VideoPlayerScreen(
                                                 )
                                             }
 
-                                            // Exact 2 AI Subtitle Options: AI Sub & Voice AI (Speech-to-Subtitle)
+                                            // Exact 2 AI Subtitle Options: AI Sub (Active) & AI Translate (Coming Soon)
                                             Row(
                                                 modifier = Modifier.fillMaxWidth(),
                                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                                             ) {
                                                 AiSubtitleMode.entries.forEach { mode ->
-                                                    val modeSelected = aiSubtitleState.mode == mode
+                                                    val isComingSoon = mode == AiSubtitleMode.AI_TRANSLATE
+                                                    val modeSelected = aiSubtitleState.mode == mode && !isComingSoon
                                                     FilterChip(
                                                         selected = modeSelected,
-                                                        onClick = { onSelectAiSubtitleMode(mode) },
+                                                        onClick = {
+                                                            if (isComingSoon) {
+                                                                showVoiceTranslateComingSoon = true
+                                                            } else {
+                                                                showVoiceTranslateComingSoon = false
+                                                            }
+                                                            onSelectAiSubtitleMode(mode)
+                                                        },
                                                         label = {
                                                             Text(
-                                                                text = mode.label,
+                                                                text = if (isComingSoon) "${mode.label} • Soon" else mode.label,
                                                                 fontSize = 11.5.sp,
                                                                 fontWeight = if (modeSelected) FontWeight.Bold else FontWeight.Medium,
                                                                 maxLines = 1,
@@ -2695,11 +2941,30 @@ fun VideoPlayerScreen(
                                                     )
                                                 }
                                             }
-                                            Text(
-                                                text = "${aiSubtitleState.mode.description} Tap any language below to start immediately.",
-                                                fontSize = 11.sp,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
+                                            if (showVoiceTranslateComingSoon) {
+                                                Surface(
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    color = NeonViolet.copy(alpha = 0.22f),
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .border(1.dp, CyberCyan.copy(alpha = 0.6f), RoundedCornerShape(10.dp))
+                                                        .testTag("ai_translate_coming_soon_banner")
+                                                ) {
+                                                    Text(
+                                                        text = "Coming Soon — Free Voice-to-Subtitle will arrive in a future update. Use AI Sub right now to translate any video subtitle into 59+ languages!",
+                                                        fontSize = 11.5.sp,
+                                                        color = CyberCyan,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                                    )
+                                                }
+                                            } else {
+                                                Text(
+                                                    text = aiSubtitleState.mode.description,
+                                                    fontSize = 11.sp,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
 
                                             // Universal 59-Language Searchable Selector (Any Language -> Any Language)
                                             var aiLangQuery by remember { mutableStateOf("") }
@@ -3118,7 +3383,11 @@ fun VideoPlayerScreen(
                                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                                             )
                                                         }
-                                                        val tag = if (option.isAudioOnly) "M4A" else option.badge ?: ""
+                                                        val tag = if (option.isAudioOnly) {
+                                                            if (option.bitrateKbps > 0) "${option.bitrateKbps}k" else "M4A"
+                                                        } else {
+                                                            option.badge ?: ""
+                                                        }
                                                         if (tag.isNotBlank()) {
                                                             Surface(
                                                                 shape = RoundedCornerShape(6.dp),
@@ -3223,83 +3492,10 @@ fun VideoPlayerScreen(
                                 }
 
                                 PlayerSheetType.MORE_MENU -> {
-                                    // 1. Sleep Timer Capsule: Off | 15 | 30 | 45 | 60 | Custom
-                                    val presetSleepSelected = when {
-                                        !sleepGuardState.isEnabled -> 0
-                                        sleepGuardState.intervalMinutes in listOf(15, 30, 45, 60) -> sleepGuardState.intervalMinutes
-                                        else -> -1
-                                    }
-                                    val sleepItems = listOf(
-                                        0 to "Off",
-                                        15 to "15",
-                                        30 to "30",
-                                        45 to "45",
-                                        60 to "60",
-                                        -1 to "Custom"
-                                    )
+                                    // 1. Compact Playback Mode Capsule [Repeat All | Play/Pause | Repeat One | Shuffle]
+                                    // (Sleep timer / Auto-pause quick row removed because Sleep Guard is already present below)
                                     Surface(
-                                        shape = RoundedCornerShape(16.dp),
-                                        color = Color(0xFF1A1A22),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .testTag("more_menu_sleep_capsule")
-                                    ) {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(4.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            sleepItems.forEach { (mins, label) ->
-                                                val selected = presetSleepSelected == mins
-                                                Box(
-                                                    modifier = Modifier
-                                                        .weight(if (mins == -1) 1.3f else 1f)
-                                                        .height(36.dp)
-                                                        .clip(RoundedCornerShape(12.dp))
-                                                        .background(if (selected) Color.White else Color.Transparent)
-                                                        .clickable {
-                                                            if (mins == -1) {
-                                                                reopenMoreMenuAfterOverlay = true
-                                                                activeSheet = PlayerSheetType.NONE
-                                                                sheetFullScreen = false
-                                                                onOpenSleepGuard()
-                                                            } else {
-                                                                onQuickSetSleepTimer(mins)
-                                                            }
-                                                        }
-                                                        .testTag("more_sleep_${label.lowercase()}"),
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    Text(
-                                                        text = label,
-                                                        fontSize = 12.5.sp,
-                                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                                        color = if (selected) Color.Black else Color.White.copy(alpha = 0.65f),
-                                                        maxLines = 1
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    // 2. Mode Status Label + 4-Segment Control Capsule [Repeat All | Play/Pause | Repeat One | Shuffle]
-                                    val modeStatusText = when {
-                                        playbackState.repeatMode == 1 -> "Repeat One"
-                                        playbackState.repeatMode == 2 -> "Repeat All"
-                                        playbackState.shuffleEnabled -> "Shuffle"
-                                        else -> "Normal"
-                                    }
-                                    Text(
-                                        text = modeStatusText,
-                                        fontSize = 13.sp,
-                                        color = Color.White.copy(alpha = 0.65f),
-                                        fontWeight = FontWeight.Medium,
-                                        modifier = Modifier.padding(top = 4.dp, start = 4.dp)
-                                    )
-
-                                    Surface(
-                                        shape = RoundedCornerShape(16.dp),
+                                        shape = RoundedCornerShape(12.dp),
                                         color = Color(0xFF1A1A22),
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -3308,13 +3504,12 @@ fun VideoPlayerScreen(
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .padding(4.dp),
+                                                .padding(3.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             val repAllSelected = playbackState.repeatMode == 2
                                             val repOneSelected = playbackState.repeatMode == 1
                                             val shuffleSelected = playbackState.shuffleEnabled
-                                            val playSelected = !repAllSelected && !repOneSelected && !shuffleSelected
 
                                             val modeSegments = listOf(
                                                 Triple(
@@ -3322,11 +3517,6 @@ fun VideoPlayerScreen(
                                                     "Repeat All",
                                                     repAllSelected
                                                 ) to { onSetRepeatMode(if (repAllSelected) 0 else 2) },
-                                                Triple(
-                                                    if (playbackState.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                                    if (playbackState.isPlaying) "Pause" else "Play",
-                                                    playSelected
-                                                ) to { onTogglePlayPause() },
                                                 Triple(
                                                     Icons.Filled.RepeatOne,
                                                     "Repeat One",
@@ -3344,8 +3534,8 @@ fun VideoPlayerScreen(
                                                 Box(
                                                     modifier = Modifier
                                                         .weight(1f)
-                                                        .height(42.dp)
-                                                        .clip(RoundedCornerShape(12.dp))
+                                                        .height(if (sheetFullScreen) 40.dp else 30.dp)
+                                                        .clip(RoundedCornerShape(9.dp))
                                                         .background(if (isSel) Color.White else Color.Transparent)
                                                         .clickable(onClick = action)
                                                         .testTag("more_mode_seg_$idx"),
@@ -3355,16 +3545,16 @@ fun VideoPlayerScreen(
                                                         imageVector = iconVec,
                                                         contentDescription = desc,
                                                         tint = if (isSel) Color.Black else Color.White.copy(alpha = 0.85f),
-                                                        modifier = Modifier.size(22.dp)
+                                                        modifier = Modifier.size(if (sheetFullScreen) 21.dp else 16.dp)
                                                     )
                                                 }
                                             }
                                         }
                                     }
 
-                                    Spacer(modifier = Modifier.height(4.dp))
+                                    Spacer(modifier = Modifier.height(if (sheetFullScreen) 4.dp else 2.dp))
 
-                                    // 3. 4-Column Outlined White Icon Grid (matches reference design cleanly)
+                                    // 2. Ultra-Compact 4-Column Corner Grid
                                     val downloadableUrl = playbackState.currentUri
                                     val canDownloadCurrent = remember(downloadableUrl, playbackState.isOnline, playbackState.isVaultVideo) {
                                         playbackState.isOnline &&
@@ -3413,18 +3603,6 @@ fun VideoPlayerScreen(
                                         )
                                         add(
                                             MoreGridAction(
-                                                icon = Icons.Outlined.Share,
-                                                label = "Share",
-                                                testTag = "more_menu_share",
-                                                onClick = {
-                                                    activeSheet = PlayerSheetType.NONE
-                                                    sheetFullScreen = false
-                                                    onShareVideo()
-                                                }
-                                            )
-                                        )
-                                        add(
-                                            MoreGridAction(
                                                 icon = Icons.Outlined.Info,
                                                 label = "Info",
                                                 testTag = "more_menu_info",
@@ -3459,18 +3637,21 @@ fun VideoPlayerScreen(
                                                 }
                                             )
                                         )
-                                        add(
-                                            MoreGridAction(
-                                                icon = Icons.Outlined.HighQuality,
-                                                label = "Quality",
-                                                tint = if (playbackState.streamingQualityCap != StreamingQualityCap.AUTO) CyberCyan else Color.White,
-                                                testTag = "more_menu_quality",
-                                                onClick = {
-                                                    returnToMoreMenuFromSheet = true
-                                                    activeSheet = PlayerSheetType.QUALITY
-                                                }
+                                        // Quality option shown ONLY during online streaming
+                                        if (playbackState.isOnline) {
+                                            add(
+                                                MoreGridAction(
+                                                    icon = Icons.Outlined.HighQuality,
+                                                    label = "Quality",
+                                                    tint = if (playbackState.streamingQualityCap != StreamingQualityCap.AUTO) CyberCyan else Color.White,
+                                                    testTag = "more_menu_quality",
+                                                    onClick = {
+                                                        returnToMoreMenuFromSheet = true
+                                                        activeSheet = PlayerSheetType.QUALITY
+                                                    }
+                                                )
                                             )
-                                        )
+                                        }
                                         add(
                                             MoreGridAction(
                                                 icon = Icons.Outlined.Speed,
@@ -3592,30 +3773,33 @@ fun VideoPlayerScreen(
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .padding(vertical = 6.dp),
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                .padding(vertical = if (sheetFullScreen) 5.dp else 1.5.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(3.dp)
                                         ) {
                                             rowItems.forEach { action ->
                                                 Column(
                                                     modifier = Modifier
                                                         .weight(1f)
-                                                        .clip(RoundedCornerShape(12.dp))
+                                                        .clip(RoundedCornerShape(10.dp))
                                                         .clickable(onClick = action.onClick)
-                                                        .padding(vertical = 8.dp, horizontal = 2.dp)
+                                                        .padding(
+                                                            vertical = if (sheetFullScreen) 7.dp else 4.dp,
+                                                            horizontal = 1.dp
+                                                        )
                                                         .testTag(action.testTag),
                                                     horizontalAlignment = Alignment.CenterHorizontally,
-                                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                                    verticalArrangement = Arrangement.spacedBy(if (sheetFullScreen) 5.dp else 2.dp)
                                                 ) {
                                                     Icon(
                                                         imageVector = action.icon,
                                                         contentDescription = action.label,
                                                         tint = action.tint,
-                                                        modifier = Modifier.size(25.dp)
+                                                        modifier = Modifier.size(if (sheetFullScreen) 23.dp else 18.dp)
                                                     )
                                                     Text(
                                                         text = action.label,
-                                                        fontSize = 11.sp,
-                                                        color = Color.White.copy(alpha = 0.78f),
+                                                        fontSize = if (sheetFullScreen) 11.sp else 9.sp,
+                                                        color = Color.White.copy(alpha = 0.8f),
                                                         textAlign = TextAlign.Center,
                                                         maxLines = 1,
                                                         overflow = TextOverflow.Ellipsis
@@ -3629,91 +3813,7 @@ fun VideoPlayerScreen(
                                     }
                                 }
 
-                                PlayerSheetType.VIDEO_LIST -> {
-                                    val qItems = remember(playbackState.currentUri, playbackState.queueSize, playbackState.queueIndex) {
-                                        PlayerManager.getVideoQueue()
-                                    }
-                                    if (qItems.isEmpty()) {
-                                        Text(
-                                            text = "No queued videos available.",
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    } else {
-                                        qItems.forEachIndexed { idx, item ->
-                                            val isCurrent = idx == playbackState.queueIndex
-                                            val displayTitle = remember(item.title) {
-                                                VideoTitleFormatter.parse(item.title).displayTitle
-                                            }
-                                            Surface(
-                                                shape = RoundedCornerShape(12.dp),
-                                                color = if (isCurrent) NeonViolet.copy(alpha = 0.24f) else MaterialTheme.colorScheme.surfaceContainerHigh,
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .border(
-                                                        width = if (isCurrent) 1.3.dp else 0.8.dp,
-                                                        color = if (isCurrent) CyberCyan else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
-                                                        shape = RoundedCornerShape(12.dp)
-                                                    )
-                                                    .clip(RoundedCornerShape(12.dp))
-                                                    .clickable {
-                                                        activeSheet = PlayerSheetType.NONE
-                                                        sheetFullScreen = false
-                                                        if (!isCurrent) {
-                                                            onPlayQueueItem(idx)
-                                                        }
-                                                    }
-                                                    .testTag("player_queue_item_$idx")
-                                            ) {
-                                                Row(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                                ) {
-                                                    Text(
-                                                        text = "${idx + 1}",
-                                                        fontFamily = MonoFontFamily,
-                                                        fontWeight = FontWeight.Bold,
-                                                        color = if (isCurrent) CyberCyan else MaterialTheme.colorScheme.onSurfaceVariant,
-                                                        fontSize = 13.sp
-                                                    )
-                                                    Column(modifier = Modifier.weight(1f)) {
-                                                        Text(
-                                                            text = displayTitle,
-                                                            style = MaterialTheme.typography.bodyMedium,
-                                                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
-                                                            color = if (isCurrent) CyberCyan else MaterialTheme.colorScheme.onSurface,
-                                                            maxLines = 1,
-                                                            overflow = TextOverflow.Ellipsis
-                                                        )
-                                                        val metaParts = buildList {
-                                                            if (item.durationMs > 0L) add(SubtitleSyncEngine.formatTimestamp(item.durationMs))
-                                                            val sz = formatFileSize(item.sizeBytes)
-                                                            if (sz.isNotBlank()) add(sz)
-                                                        }.joinToString(" • ")
-                                                        if (metaParts.isNotBlank()) {
-                                                            Text(
-                                                                text = metaParts,
-                                                                style = MaterialTheme.typography.labelSmall,
-                                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                            )
-                                                        }
-                                                    }
-                                                    if (isCurrent) {
-                                                        Icon(
-                                                            imageVector = Icons.Filled.PlayArrow,
-                                                            contentDescription = "Playing",
-                                                            tint = CyberCyan,
-                                                            modifier = Modifier.size(20.dp)
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
+                                PlayerSheetType.VIDEO_LIST -> Unit
 
                                 PlayerSheetType.EQ_SOUND -> {
                                     // Extra Sound Booster (100% - 200%)
@@ -3877,6 +3977,7 @@ fun VideoPlayerScreen(
 
                                 PlayerSheetType.NONE -> Unit
                             }
+                        }
                         }
                     }
                 }

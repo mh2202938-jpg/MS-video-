@@ -124,7 +124,7 @@ enum class AiSubtitleLanguage(
 
 enum class AiSubtitleMode(val label: String, val description: String) {
     AI_SUB("AI Sub", "Translates video or external subtitles into smart conversational Bangla & 59+ world languages."),
-    AI_TRANSLATE("Voice AI", "Listens directly to the video speech/voice and generates live subtitles in your selected language.")
+    AI_TRANSLATE("AI Translate", "Coming Soon — Voice-to-subtitle translation will arrive in an upcoming update")
 }
 
 sealed interface AiSubtitleStatus {
@@ -340,6 +340,11 @@ object AiSubtitleEngine {
         previousContext: List<String> = emptyList(),
         httpHeaders: Map<String, String> = emptyMap()
     ): Result<List<SubtitleCue>> = withContext(Dispatchers.IO) {
+        if (com.google.firebase.FirebaseApp.getApps(context).isEmpty()) {
+            return@withContext Result.failure(
+                AppCheckBlockedException("Voice AI requires Firebase setup. Use AI Sub for free on-device subtitles.")
+            )
+        }
         try {
             val extracted = extractAudioSegmentUniversal(
                 context = context,

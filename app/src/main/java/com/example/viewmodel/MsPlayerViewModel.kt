@@ -146,13 +146,18 @@ class MsPlayerViewModel(application: Application) : AndroidViewModel(application
     val downloadManager = VideoDownloadManager(
         context = application,
         onDownloadCompleted = { entity ->
-            mediaRepo.saveDownloadedVideo(entity)
             if (entity.mimeType.startsWith("audio/", ignoreCase = true)) {
-                refreshDeviceAudio(silent = true)
+                refreshDeviceAudio(silent = false)
+                viewModelScope.launch {
+                    delay(700L)
+                    refreshDeviceAudio(silent = true)
+                }
+                _toastMessages.tryEmit("Audio saved to Music/${VideoDownloadManager.AUDIO_DOWNLOADS_SUBFOLDER}: ${entity.title}")
             } else {
+                mediaRepo.saveDownloadedVideo(entity)
                 mediaRepo.syncDeviceMemoryVideos()
+                _toastMessages.tryEmit("Download completed: ${entity.title}")
             }
-            _toastMessages.tryEmit("Download completed: ${entity.title}")
         }
     )
     val transferManager = MsFileTransferManager(
@@ -277,11 +282,13 @@ class MsPlayerViewModel(application: Application) : AndroidViewModel(application
         emptyList()
     )
 
-    val downloadedVideos: StateFlow<List<DownloadedVideoEntity>> = mediaRepo.downloadedVideos.stateIn(
-        viewModelScope,
-        SharingStarted.WhileSubscribed(5000),
-        emptyList()
-    )
+    val downloadedVideos: StateFlow<List<DownloadedVideoEntity>> = mediaRepo.downloadedVideos
+        .map { list -> list.filterNot { it.mimeType.startsWith("audio/", ignoreCase = true) } }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5000),
+            emptyList()
+        )
 
     private val _audioTracks = MutableStateFlow<List<AudioTrack>>(emptyList())
     val audioTracks: StateFlow<List<AudioTrack>> = _audioTracks.asStateFlow()
@@ -762,7 +769,12 @@ class MsPlayerViewModel(application: Application) : AndroidViewModel(application
                 } else {
                     baseList
                 }
-                val queueItems = orderedForQueue.map {
+                val withCurrent = if (orderedForQueue.any { it.uri == video.uri }) {
+                    orderedForQueue
+                } else {
+                    listOf(latestRecord) + orderedForQueue
+                }
+                val queueItems = withCurrent.map {
                     VideoQueueItem(
                         uri = it.uri,
                         title = it.title,
@@ -849,14 +861,7 @@ class MsPlayerViewModel(application: Application) : AndroidViewModel(application
             var finalReferer = customReferer?.trim()?.takeIf { it.isNotEmpty() }
 
             if (platform == VideoPlatform.YOUTUBE) {
-                runCatching {
-                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(normalized.playableUrl)).apply {
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    }
-                    getApplication<Application>().startActivity(intent)
-                }.onFailure {
-                    _toastMessages.tryEmit("Open this YouTube link in the YouTube app.")
-                }
+                _toastMessages.tryEmit("YouTube links cannot be streamed or downloaded due to platform DRM/policy.")
                 return@launch
             }
 
@@ -1319,10 +1324,34 @@ class MsPlayerViewModel(application: Application) : AndroidViewModel(application
                     UniversalSubtitleParser.loadFromUri(getApplication(), Uri.parse(subUriStr))
                 }.getOrNull()
             }
+            val restoredTitle = latest?.title ?: snapshot.playbackTitle
+            if (!snapshot.playbackIsOnline) {
+                val baseList = localVideos.value
+                if (baseList.isNotEmpty()) {
+                    val openedMeta = VideoTitleFormatter.parse(restoredTitle)
+                    val orderedForQueue = if (sortOption.value == VideoSortOption.NAME || openedMeta.episodeNumber != null) {
+                        baseList.sortedWith(VideoTitleFormatter.naturalEpisodeComparator)
+                    } else {
+                        baseList
+                    }
+                    val queueItems = orderedForQueue.map {
+                        VideoQueueItem(
+                            uri = it.uri,
+                            title = it.title,
+                            folderName = it.folderName,
+                            sizeBytes = it.sizeBytes,
+                            mimeType = it.mimeType,
+                            isOnline = false,
+                            durationMs = it.durationMs
+                        )
+                    }
+                    PlayerManager.setVideoQueue(queueItems, uri)
+                }
+            }
             PlayerManager.prepareAndPlay(
                 context = getApplication(),
                 uriString = uri,
-                title = latest?.title ?: snapshot.playbackTitle,
+                title = restoredTitle,
                 folderName = latest?.folderName ?: snapshot.playbackFolder,
                 sizeBytes = latest?.sizeBytes ?: snapshot.playbackSizeBytes,
                 mimeType = latest?.mimeType ?: snapshot.playbackMimeType,
@@ -1383,26 +1412,28 @@ class MsPlayerViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    // --- Live AI Subtitles (59+ World Languages: AI Sub + Live Voice AI) ---
+    // --- Live AI Subtitles (59+ World Languages: AI Sub On-Device Free, AI Translate Coming Soon) ---
 
     fun setAiSubtitleMode(mode: AiSubtitleMode) {
+        if (mode == AiSubtitleMode.AI_TRANSLATE) {
+            _toastMessages.tryEmit("AI Voice Translate — Coming Soon! Use AI Sub to translate subtitles offline.")
+            _aiSubtitleState.update { it.copy(mode = AiSubtitleMode.AI_SUB) }
+            return
+        }
         aiProcessedChunks.clear()
-        val pb = PlayerManager.state.value
+        val wasEnabled = _aiSubtitleState.value.enabled
         val lang = _aiSubtitleState.value.language
-        PlayerManager.setAiSubtitlesOverlayActive(true)
-        com.example.player.LiveAudioCaptureBuffer.setSession(
-            uri = pb.currentUri,
-            enabled = (mode == AiSubtitleMode.AI_TRANSLATE && !pb.isVaultVideo)
-        )
+        com.example.player.LiveAudioCaptureBuffer.setSession(uri = null, enabled = false)
         _aiSubtitleState.update {
             it.copy(
-                enabled = true,
-                mode = mode,
-                cues = emptyList(),
-                status = AiSubtitleStatus.Generating("${mode.label} • ${lang.nativeName}...")
+                mode = AiSubtitleMode.AI_SUB,
+                cues = if (wasEnabled) emptyList() else it.cues,
+                status = if (wasEnabled) AiSubtitleStatus.Generating("AI Sub • ${lang.nativeName}...") else AiSubtitleStatus.Idle
             )
         }
-        startLiveAiSubtitleLoop()
+        if (wasEnabled) {
+            startLiveAiSubtitleLoop()
+        }
     }
 
     fun setAiSubtitleLanguage(language: AiSubtitleLanguage) {
@@ -1410,37 +1441,27 @@ class MsPlayerViewModel(application: Application) : AndroidViewModel(application
             prefsRepo.setAiSubtitleLanguageCode(language.code)
         }
         aiProcessedChunks.clear()
-        val pb = PlayerManager.state.value
-        val currentState = _aiSubtitleState.value
-        val hasSubtitleTracks = pb.syncableCues.isNotEmpty() || pb.embeddedSubtitleTracks.isNotEmpty()
-        val effectiveMode = when {
-            !currentState.enabled && !hasSubtitleTracks && !pb.isVaultVideo -> AiSubtitleMode.AI_TRANSLATE
-            else -> currentState.mode
-        }
-        PlayerManager.setAiSubtitlesOverlayActive(true)
-        com.example.player.LiveAudioCaptureBuffer.setSession(
-            uri = pb.currentUri,
-            enabled = (effectiveMode == AiSubtitleMode.AI_TRANSLATE && !pb.isVaultVideo)
-        )
+        val wasEnabled = _aiSubtitleState.value.enabled
         _aiSubtitleState.update {
             it.copy(
-                enabled = true,
-                mode = effectiveMode,
+                mode = AiSubtitleMode.AI_SUB,
                 language = language,
                 cues = emptyList(),
-                status = AiSubtitleStatus.Generating("${effectiveMode.label} • ${language.nativeName}...")
+                status = if (wasEnabled) AiSubtitleStatus.Generating("Switching to ${language.nativeName}...") else AiSubtitleStatus.Idle
             )
         }
-        startLiveAiSubtitleLoop()
+        if (wasEnabled) {
+            startLiveAiSubtitleLoop()
+        }
     }
 
     fun toggleAiSubtitles(enabled: Boolean) {
         val savedLang = AiSubtitleLanguage.fromCode(preferences.value.aiSubtitleLanguageCode)
+        com.example.player.LiveAudioCaptureBuffer.setSession(uri = null, enabled = false)
         if (!enabled) {
             aiSubtitleJob?.cancel()
             aiSubtitleJob = null
             aiProcessedChunks.clear()
-            com.example.player.LiveAudioCaptureBuffer.setSession(uri = null, enabled = false)
             _aiSubtitleState.update {
                 it.copy(
                     enabled = false,
@@ -1451,23 +1472,12 @@ class MsPlayerViewModel(application: Application) : AndroidViewModel(application
             return
         }
         aiProcessedChunks.clear()
-        val pb = PlayerManager.state.value
-        val hasSubtitleTracks = pb.syncableCues.isNotEmpty() || pb.embeddedSubtitleTracks.isNotEmpty()
-        val effectiveMode = if (!hasSubtitleTracks && !pb.isVaultVideo) {
-            AiSubtitleMode.AI_TRANSLATE
-        } else {
-            _aiSubtitleState.value.mode
-        }
         PlayerManager.setAiSubtitlesOverlayActive(true)
-        com.example.player.LiveAudioCaptureBuffer.setSession(
-            uri = pb.currentUri,
-            enabled = (effectiveMode == AiSubtitleMode.AI_TRANSLATE && !pb.isVaultVideo)
-        )
         _aiSubtitleState.value = AiSubtitleState(
             enabled = true,
             language = savedLang,
-            mode = effectiveMode,
-            status = AiSubtitleStatus.Generating("${effectiveMode.label} • Preparing ${savedLang.nativeName}..."),
+            mode = AiSubtitleMode.AI_SUB,
+            status = AiSubtitleStatus.Generating("AI Sub • Preparing ${savedLang.nativeName}..."),
             cues = emptyList()
         )
         startLiveAiSubtitleLoop()
@@ -1628,22 +1638,11 @@ class MsPlayerViewModel(application: Application) : AndroidViewModel(application
                                         }
                                     )
                                 }
-                            } else if (!pb.isVaultVideo) {
-                                // No subtitle track found — seamlessly switch to Voice AI so speech becomes subtitles automatically
-                                aiProcessedChunks.clear()
-                                com.example.player.LiveAudioCaptureBuffer.setSession(videoUri, enabled = true)
-                                _aiSubtitleState.update {
-                                    it.copy(
-                                        mode = AiSubtitleMode.AI_TRANSLATE,
-                                        status = AiSubtitleStatus.Generating("Voice AI • Listening to audio (${targetLang.nativeName})...")
-                                    )
-                                }
-                                continue
                             } else {
                                 _aiSubtitleState.update {
                                     it.copy(
                                         status = AiSubtitleStatus.Error(
-                                            "No subtitle track found. Tap CC to load a subtitle file for AI Sub."
+                                            "No subtitle track found. Tap CC to load a .srt/.ass subtitle file for AI Sub."
                                         )
                                     )
                                 }

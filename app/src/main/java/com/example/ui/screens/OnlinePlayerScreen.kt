@@ -305,7 +305,6 @@ fun OnlinePlayerScreen(
                             VideoPlatform.X_TWITTER,
                             VideoPlatform.REDDIT,
                             VideoPlatform.VIMEO,
-                            VideoPlatform.YOUTUBE,
                             VideoPlatform.GOOGLE_DRIVE,
                             VideoPlatform.DIRECT_VIDEO
                         ).forEach { plat ->
@@ -456,39 +455,17 @@ fun OnlinePlayerScreen(
                     if (isYouTubeLink && normalizedPreview != null) {
                         Surface(
                             shape = RoundedCornerShape(12.dp),
-                            color = Color(0xFFFF0000).copy(alpha = 0.14f),
+                            color = AlertCrimson.copy(alpha = 0.14f),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .border(0.8.dp, Color(0xFFFF0000).copy(alpha = 0.5f), RoundedCornerShape(12.dp))
+                                .border(0.8.dp, AlertCrimson.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Text(
-                                    text = "YouTube restricts direct downloads under platform policy/DRM. Open directly in YouTube:",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Color.White.copy(alpha = 0.9f),
-                                    modifier = Modifier.weight(1f)
-                                )
-                                Button(
-                                    onClick = {
-                                        runCatching {
-                                            context.startActivity(
-                                                Intent(Intent.ACTION_VIEW, Uri.parse(normalizedPreview.playableUrl)).apply {
-                                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                                }
-                                            )
-                                        }
-                                    },
-                                    shape = RoundedCornerShape(10.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFF0000)),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
-                                ) {
-                                    Text("Open YouTube", color = Color.White, fontSize = 11.5.sp, fontWeight = FontWeight.Bold)
-                                }
-                            }
+                            Text(
+                                text = "YouTube links cannot be streamed or downloaded in MS Player due to platform DRM and policy restrictions.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color.White.copy(alpha = 0.9f),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                            )
                         }
                     }
 
@@ -549,7 +526,7 @@ fun OnlinePlayerScreen(
                                 val normalized = VideoUrlNormalizer.extractAndNormalize(urlText)
                                 if (normalized == null) {
                                     validationError = strings.invalidUrlError
-                                } else {
+                                } else if (!isYouTubeLink) {
                                     onPlayUrl(
                                         normalized.playableUrl,
                                         titleText.trim().ifBlank { null },
@@ -557,6 +534,7 @@ fun OnlinePlayerScreen(
                                     )
                                 }
                             },
+                            enabled = !isYouTubeLink,
                             shape = RoundedCornerShape(24.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = NeonViolet,
@@ -1121,7 +1099,7 @@ fun OnlinePlayerScreen(
                                                 )
                                             } else if (option.isAudioOnly) {
                                                 Text(
-                                                    text = "M4A",
+                                                    text = if (option.bitrateKbps > 0) "${option.bitrateKbps} kbps" else "M4A",
                                                     fontFamily = MonoFontFamily,
                                                     fontSize = 11.5.sp,
                                                     fontWeight = FontWeight.SemiBold,

@@ -8,6 +8,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.res.Configuration
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
@@ -159,6 +162,7 @@ class MainActivity : FragmentActivity() {
     private var wasVideoPlayingBeforeStop = false
     private var isOnVideoPlayerRoute by mutableStateOf(false)
     private var pendingExternalUri by mutableStateOf<Uri?>(null)
+    private var pipSourceRect: Rect? = null
 
     private val pipControlReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -183,6 +187,7 @@ class MainActivity : FragmentActivity() {
                 statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
                 navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
             )
+            window?.setBackgroundDrawable(ColorDrawable(android.graphics.Color.BLACK))
         }
 
         runCatching {
@@ -225,10 +230,17 @@ class MainActivity : FragmentActivity() {
                 onRequestPip = { enterPipIfSupported() },
                 onActivePlayerRouteChanged = { active ->
                     isOnVideoPlayerRoute = active
+                    applyPipWindowOpaque(active || isInPipState)
                     applyImmersiveVideoFullscreen(active && !isInPipState)
                     updatePipParamsNow()
                 },
-                onSecureScreenChanged = { secure -> applySecureWindowFlag(secure) }
+                onSecureScreenChanged = { secure -> applySecureWindowFlag(secure) },
+                onPipSourceRectChanged = { rect ->
+                    if (!rect.isEmpty && pipSourceRect != rect) {
+                        pipSourceRect = Rect(rect)
+                        updatePipParamsNow()
+                    }
+                }
             )
         }
     }
@@ -251,9 +263,18 @@ class MainActivity : FragmentActivity() {
         runCatching {
             val prefs = viewModel.preferences.value
             val pb = PlayerManager.state.value
-            // Automatically enter floating PiP Pop-up View on Home screen when a video is playing!
-            // Never enter PiP for encrypted Private Lock Folder videos or Audio-Only mode.
-            if (isOnVideoPlayerRoute && pb.isPlaying && prefs.autoPipEnabled && !pb.isVaultVideo && !pb.isAudioOnlyMode) {
+            // On Android 12+ (API 31+), setAutoEnterEnabled(true) handles Auto-PiP natively.
+            // Calling enterPictureInPictureMode() again mid-transition causes cross-fade alpha glitches.
+            val handledByAutoEnter = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+            if (!handledByAutoEnter &&
+                !isInPictureInPictureMode &&
+                !isInPipState &&
+                isOnVideoPlayerRoute &&
+                pb.isPlaying &&
+                prefs.autoPipEnabled &&
+                !pb.isVaultVideo &&
+                !pb.isAudioOnlyMode
+            ) {
                 enterPipIfSupported()
             }
         }
@@ -272,6 +293,7 @@ class MainActivity : FragmentActivity() {
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         isInPipState = isInPictureInPictureMode
+        applyPipWindowOpaque(isInPictureInPictureMode || isOnVideoPlayerRoute)
         if (isInPictureInPictureMode) {
             wasInPipSession = true
             applyImmersiveVideoFullscreen(false)
@@ -393,6 +415,20 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    private fun applyPipWindowOpaque(opaque: Boolean) {
+        runCatching {
+            val win = window ?: return
+            win.setBackgroundDrawable(ColorDrawable(android.graphics.Color.BLACK))
+            win.setFormat(if (opaque) PixelFormat.OPAQUE else PixelFormat.TRANSLUCENT)
+            win.decorView.alpha = 1f
+            val lp = win.attributes
+            if (lp.alpha != 1f) {
+                lp.alpha = 1f
+                win.attributes = lp
+            }
+        }
+    }
+
     private fun buildPipParams(autoEnter: Boolean): PictureInPictureParams? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
         val isPlaying = PlayerManager.state.value.isPlaying
@@ -413,9 +449,19 @@ class MainActivity : FragmentActivity() {
                 title = "Forward 10s"
             )
         )
+        val videoSize = runCatching { PlayerManager.getOrCreatePlayer(applicationContext).videoSize }.getOrNull()
+        val aspectRatio = if (videoSize != null && videoSize.width > 0 && videoSize.height > 0) {
+            val ratio = videoSize.width.toFloat() / videoSize.height.toFloat()
+            if (ratio in 0.42f..2.38f) Rational(videoSize.width, videoSize.height) else Rational(16, 9)
+        } else {
+            Rational(16, 9)
+        }
         val builder = PictureInPictureParams.Builder()
-            .setAspectRatio(Rational(16, 9))
+            .setAspectRatio(aspectRatio)
             .setActions(actions)
+        pipSourceRect?.takeIf { !it.isEmpty }?.let { rect ->
+            builder.setSourceRectHint(rect)
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             builder.setAutoEnterEnabled(autoEnter)
             builder.setSeamlessResizeEnabled(true)
@@ -461,7 +507,8 @@ class MainActivity : FragmentActivity() {
     private fun enterPipIfSupported() {
         val pb = PlayerManager.state.value
         if (pb.isVaultVideo || pb.isAudioOnlyMode) return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isInPictureInPictureMode) {
+            applyPipWindowOpaque(true)
             runCatching {
                 buildPipParams(autoEnter = true)?.let { params ->
                     enterPictureInPictureMode(params)
