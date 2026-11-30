@@ -42,6 +42,12 @@ interface MediaDao {
     @Query("UPDATE video_records SET lastPlayedAt = 0, lastPositionMs = 0 WHERE isOnline = 0")
     suspend fun clearLocalHistory()
 
+    @Query("UPDATE video_records SET lastPlayedAt = 0, lastPositionMs = 0 WHERE uri = :uri")
+    suspend fun clearHistoryForUri(uri: String)
+
+    @Query("UPDATE video_records SET lastPlayedAt = 0, lastPositionMs = 0 WHERE uri IN (:uris)")
+    suspend fun clearHistoryForUris(uris: List<String>)
+
     @Query("DELETE FROM video_records WHERE isOnline = 1 AND isFavorite = 0")
     suspend fun clearNonFavoriteOnlineHistory()
 

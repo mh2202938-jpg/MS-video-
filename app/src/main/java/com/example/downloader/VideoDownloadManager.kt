@@ -8,6 +8,10 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMuxer
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -15,6 +19,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
+import java.nio.ByteBuffer
 import androidx.annotation.OptIn
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -623,6 +628,27 @@ class VideoDownloadManager(
                 var committedBytes = finalDownloadedBytes
                 var committedMime = finalItem.mimeType
                 var transformedFile: File? = null
+                var containerSrcFile: File? = null
+
+                fun prepareNamedSourceFile(): File {
+                    containerSrcFile?.let { if (it.exists()) return it }
+                    val srcExt = guessExtension(probe.finalUrl).ifBlank {
+                        when {
+                            resolvedMime.contains("matroska") -> "mkv"
+                            resolvedMime.contains("webm") -> "webm"
+                            resolvedMime.contains("quicktime") -> "mov"
+                            resolvedMime.contains("mpeg") -> "mp3"
+                            else -> "mp4"
+                        }
+                    }
+                    val named = File(stagingDir, "${id}_src.$srcExt")
+                    if (named.exists()) named.delete()
+                    if (!tempFile.renameTo(named)) {
+                        tempFile.copyTo(named, overwrite = true)
+                    }
+                    containerSrcFile = named
+                    return named
+                }
 
                 if (finalItem.isAudioOnly) {
                     val alreadyAudioStream = finalItem.mimeType.startsWith("audio/") ||
@@ -634,8 +660,9 @@ class VideoDownloadManager(
                                 statusDetail = "Extracting clean M4A audio..."
                             )
                         }
+                        val srcForExtract = prepareNamedSourceFile()
                         val outM4a = File(stagingDir, "${id}_audio.m4a")
-                        val ok = extractAudioFromDownloadedFile(tempFile, outM4a)
+                        val ok = extractAudioFromDownloadedFile(srcForExtract, outM4a)
                         if (ok && outM4a.exists() && outM4a.length() > 1024L) {
                             transformedFile = outM4a
                             fileToCommit = outM4a
@@ -643,8 +670,10 @@ class VideoDownloadManager(
                             committedMime = "audio/mp4"
                         } else {
                             runCatching { outM4a.delete() }
-                            throw IllegalStateException("Could not extract audio track from this stream.")
+                            throw IllegalStateException("Could not extract audio track from this video.")
                         }
+                    } else {
+                        committedMime = resolvedMime.takeIf { it.startsWith("audio/") } ?: "audio/mp4"
                     }
                 } else {
                     // If user selected a target resolution on a single-source direct link, transcode via Media3 Transformer
@@ -656,8 +685,9 @@ class VideoDownloadManager(
                                 statusDetail = "Optimizing video to ${targetHeight}p..."
                             )
                         }
+                        val srcForTranscode = prepareNamedSourceFile()
                         val outMp4 = File(stagingDir, "${id}_${targetHeight}p.mp4")
-                        val ok = transcodeDownloadedFileToHeight(tempFile, outMp4, targetHeight)
+                        val ok = transcodeDownloadedFileToHeight(srcForTranscode, outMp4, targetHeight)
                         if (ok && outMp4.exists() && outMp4.length() > 1024L) {
                             transformedFile = outMp4
                             fileToCommit = outMp4
@@ -671,6 +701,7 @@ class VideoDownloadManager(
 
                 if (!isActive) {
                     runCatching { transformedFile?.delete() }
+                    runCatching { containerSrcFile?.delete() }
                     return@launch
                 }
 
@@ -688,6 +719,7 @@ class VideoDownloadManager(
                     )
                 }
                 runCatching { tempFile.delete() }
+                runCatching { containerSrcFile?.delete() }
                 runCatching { transformedFile?.delete() }
                 runCatching { metaFileFor(tempFile).delete() }
 
@@ -1097,43 +1129,104 @@ class VideoDownloadManager(
     private suspend fun extractAudioFromDownloadedFile(
         inputFile: File,
         outputFile: File
-    ): Boolean = suspendCancellableCoroutine { cont ->
-        val mainHandler = Handler(Looper.getMainLooper())
-        mainHandler.post {
-            try {
-                if (outputFile.exists()) outputFile.delete()
-                val mediaItem = MediaItem.fromUri(Uri.fromFile(inputFile))
-                val edited = EditedMediaItem.Builder(mediaItem)
-                    .setRemoveVideo(true)
-                    .build()
+    ): Boolean {
+        val transformerOk = suspendCancellableCoroutine<Boolean> { cont ->
+            val mainHandler = Handler(Looper.getMainLooper())
+            mainHandler.post {
+                try {
+                    if (outputFile.exists()) outputFile.delete()
+                    val mediaItem = MediaItem.fromUri(Uri.fromFile(inputFile))
+                    val edited = EditedMediaItem.Builder(mediaItem)
+                        .setRemoveVideo(true)
+                        .build()
 
-                val transformer = Transformer.Builder(context.applicationContext)
-                    .addListener(object : Transformer.Listener {
-                        override fun onCompleted(composition: Composition, exportResult: ExportResult) {
-                            if (cont.isActive) cont.resume(true)
+                    val transformer = Transformer.Builder(context.applicationContext)
+                        .addListener(object : Transformer.Listener {
+                            override fun onCompleted(composition: Composition, exportResult: ExportResult) {
+                                if (cont.isActive) cont.resume(true)
+                            }
+
+                            override fun onError(
+                                composition: Composition,
+                                exportResult: ExportResult,
+                                exportException: ExportException
+                            ) {
+                                if (cont.isActive) cont.resume(false)
+                            }
+                        })
+                        .build()
+
+                    cont.invokeOnCancellation {
+                        mainHandler.post {
+                            runCatching { transformer.cancel() }
+                            runCatching { outputFile.delete() }
                         }
-
-                        override fun onError(
-                            composition: Composition,
-                            exportResult: ExportResult,
-                            exportException: ExportException
-                        ) {
-                            if (cont.isActive) cont.resume(false)
-                        }
-                    })
-                    .build()
-
-                cont.invokeOnCancellation {
-                    mainHandler.post {
-                        runCatching { transformer.cancel() }
-                        runCatching { outputFile.delete() }
                     }
-                }
 
-                transformer.start(edited, outputFile.absolutePath)
-            } catch (_: Exception) {
-                if (cont.isActive) cont.resume(false)
+                    transformer.start(edited, outputFile.absolutePath)
+                } catch (_: Exception) {
+                    if (cont.isActive) cont.resume(false)
+                }
             }
+        }
+        if (transformerOk && outputFile.exists() && outputFile.length() > 1024L) {
+            return true
+        }
+        // Fallback: direct MediaExtractor + MediaMuxer audio track remux into M4A container
+        return withContext(Dispatchers.IO) {
+            extractAudioViaMediaMuxer(inputFile, outputFile)
+        }
+    }
+
+    private fun extractAudioViaMediaMuxer(inputFile: File, outputFile: File): Boolean {
+        val extractor = MediaExtractor()
+        var muxer: MediaMuxer? = null
+        return try {
+            if (outputFile.exists()) outputFile.delete()
+            extractor.setDataSource(inputFile.absolutePath)
+            var audioTrackIndex = -1
+            var audioFormat: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("audio/")) {
+                    audioTrackIndex = i
+                    audioFormat = fmt
+                    break
+                }
+            }
+            if (audioTrackIndex < 0 || audioFormat == null) return false
+
+            extractor.selectTrack(audioTrackIndex)
+            muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val muxerTrackIndex = muxer.addTrack(audioFormat)
+            muxer.start()
+
+            val maxInput = if (audioFormat.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
+                audioFormat.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE).coerceIn(64 * 1024, 1024 * 1024)
+            } else {
+                256 * 1024
+            }
+            val buffer = ByteBuffer.allocate(maxInput)
+            val bufferInfo = MediaCodec.BufferInfo()
+            while (true) {
+                val sampleSize = extractor.readSampleData(buffer, 0)
+                if (sampleSize < 0) break
+                bufferInfo.offset = 0
+                bufferInfo.size = sampleSize
+                bufferInfo.presentationTimeUs = extractor.sampleTime
+                bufferInfo.flags = extractor.sampleFlags
+                muxer.writeSampleData(muxerTrackIndex, buffer, bufferInfo)
+                extractor.advance()
+            }
+            outputFile.exists() && outputFile.length() > 1024L
+        } catch (_: Throwable) {
+            runCatching { outputFile.delete() }
+            false
+        } finally {
+            runCatching { muxer?.stop() }
+            runCatching { muxer?.release() }
+            runCatching { extractor.release() }
         }
     }
 
@@ -1190,7 +1283,9 @@ class VideoDownloadManager(
         fileName: String,
         mimeType: String
     ): Pair<String, String> {
-        val safeName = sanitizeFileName(fileName, "m4a")
+        val currentExt = fileName.substringAfterLast('.', "").lowercase(Locale.US)
+        val fallbackExt = if (currentExt in DIRECT_AUDIO_EXTENSIONS) currentExt else "m4a"
+        val safeName = sanitizeFileName(fileName, fallbackExt)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val relPath = "${Environment.DIRECTORY_MUSIC}/$AUDIO_DOWNLOADS_SUBFOLDER"
             val values = ContentValues().apply {

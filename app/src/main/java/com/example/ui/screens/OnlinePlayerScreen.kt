@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.BackHandler
 import android.content.Intent
 import android.net.Uri
 import android.os.Environment
@@ -32,6 +33,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.Lock
@@ -40,6 +42,7 @@ import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentPaste
 import androidx.compose.material.icons.outlined.DeleteOutline
@@ -58,6 +61,8 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -98,6 +103,7 @@ import com.example.downloader.SocialVideoLinkResolver
 import com.example.downloader.VideoDownloadManager
 import com.example.downloader.VideoPlatform
 import com.example.i18n.LocalAppStrings
+import com.example.player.StreamingQualityCap
 import com.example.ui.components.MsPrimaryGradient
 import com.example.ui.components.VideoListCard
 import com.example.ui.components.VideoThumbnailBox
@@ -135,7 +141,10 @@ fun OnlinePlayerScreen(
     onDeleteDownloadedRecord: (DownloadedVideoEntity) -> Unit = {},
     onPlayRecord: (VideoRecordEntity) -> Unit,
     onToggleFavorite: (VideoRecordEntity) -> Unit,
-    onDeleteRecord: (VideoRecordEntity) -> Unit
+    onDeleteRecord: (VideoRecordEntity) -> Unit,
+    onDeleteMultipleRecords: (List<VideoRecordEntity>) -> Unit = { list -> list.forEach(onDeleteRecord) },
+    streamingQualityCap: StreamingQualityCap = StreamingQualityCap.AUTO,
+    onStreamingQualityCapChange: (StreamingQualityCap) -> Unit = {}
 ) {
     val strings = LocalAppStrings.current
     val clipboard = LocalClipboardManager.current
@@ -154,6 +163,12 @@ fun OnlinePlayerScreen(
     var isProbingQualities by remember { mutableStateOf(false) }
     var probeResult by remember { mutableStateOf<DownloadQualityProbeResult?>(null) }
     var selectedQuality by remember { mutableStateOf<DownloadQualityOption?>(null) }
+    var selectedOnlineUris by remember { mutableStateOf<Set<String>>(emptySet()) }
+    val isOnlineSelectionMode = selectedOnlineUris.isNotEmpty()
+
+    BackHandler(enabled = isOnlineSelectionMode) {
+        selectedOnlineUris = emptySet()
+    }
 
     val normalizedPreview = remember(urlText) {
         VideoUrlNormalizer.extractAndNormalize(urlText)
@@ -477,6 +492,54 @@ fun OnlinePlayerScreen(
                         }
                     }
 
+                    // Data-Saver Streaming Quality Selector (limits max stream resolution to save MB)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Stream Quality (Data Saver)",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White.copy(alpha = 0.9f)
+                            )
+                            Text(
+                                text = streamingQualityCap.shortLabel,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = CyberCyan,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            StreamingQualityCap.entries.forEach { cap ->
+                                val selected = streamingQualityCap == cap
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { onStreamingQualityCapChange(cap) },
+                                    label = {
+                                        Text(
+                                            text = cap.shortLabel,
+                                            fontSize = 11.sp,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = NeonViolet.copy(alpha = 0.42f),
+                                        selectedLabelColor = CyberCyan
+                                    ),
+                                    modifier = Modifier.testTag("online_quality_cap_${cap.name}")
+                                )
+                            }
+                        }
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -624,11 +687,81 @@ fun OnlinePlayerScreen(
         item {
             HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
             Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = strings.onlineHistory,
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold
-            )
+            if (isOnlineSelectionMode) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.2.dp, CyberCyan.copy(alpha = 0.65f), RoundedCornerShape(14.dp))
+                        .testTag("online_multi_select_bar")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        IconButton(
+                            onClick = { selectedOnlineUris = emptySet() },
+                            modifier = Modifier.testTag("online_select_cancel_btn")
+                        ) {
+                            Icon(Icons.Filled.Close, contentDescription = "Cancel selection")
+                        }
+                        Text(
+                            text = "${selectedOnlineUris.size} selected",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = CyberCyan,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = {
+                                val all = onlineHistory.map { it.uri }.toSet()
+                                selectedOnlineUris = if (selectedOnlineUris.size == all.size) emptySet() else all
+                            },
+                            modifier = Modifier.testTag("online_select_all_btn")
+                        ) {
+                            Icon(Icons.Filled.SelectAll, contentDescription = "Select all", tint = CyberCyan)
+                        }
+                        Button(
+                            onClick = {
+                                val toRemove = onlineHistory.filter { it.uri in selectedOnlineUris }
+                                selectedOnlineUris = emptySet()
+                                if (toRemove.isNotEmpty()) onDeleteMultipleRecords(toRemove)
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = AlertCrimson, contentColor = Color.White),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.testTag("online_delete_selected_btn")
+                        ) {
+                            Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("Remove", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = strings.onlineHistory,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (onlineHistory.isNotEmpty()) {
+                        Text(
+                            text = "Hold item to multi-delete",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
         }
 
         if (onlineHistory.isEmpty()) {
@@ -645,11 +778,23 @@ fun OnlinePlayerScreen(
                     SocialVideoLinkResolver.detectPlatform(item.uri) != VideoPlatform.YOUTUBE &&
                         VideoDownloadManager.checkDownloadEligibility(item.uri).canDownload
                 }
+                val toggleSelection = {
+                    selectedOnlineUris = if (item.uri in selectedOnlineUris) {
+                        selectedOnlineUris - item.uri
+                    } else {
+                        selectedOnlineUris + item.uri
+                    }
+                }
                 VideoListCard(
                     video = item,
-                    onPlay = { onPlayRecord(item) },
+                    isSelectionMode = isOnlineSelectionMode,
+                    isSelected = item.uri in selectedOnlineUris,
+                    onLongClick = toggleSelection,
+                    onPlay = {
+                        if (isOnlineSelectionMode) toggleSelection() else onPlayRecord(item)
+                    },
                     onToggleFavorite = { onToggleFavorite(item) },
-                    onDownloadOnline = if (onDownloadUrl != null && canDownloadHistoryItem) {
+                    onDownloadOnline = if (!isOnlineSelectionMode && onDownloadUrl != null && canDownloadHistoryItem) {
                         {
                             val norm = VideoUrlNormalizer.extractAndNormalize(item.uri)
                             sheetTargetUrl = norm?.playableUrl ?: item.uri

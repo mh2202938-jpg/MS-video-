@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.msplayer.vdkxmr"
     minSdk = 24
     targetSdk = 36
-    versionCode = 12
-    versionName = "2.9.1"
+    versionCode = 13
+    versionName = "3.0.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     resourceConfigurations += listOf("en", "bn")

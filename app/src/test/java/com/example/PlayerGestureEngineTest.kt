@@ -194,8 +194,24 @@ class PlayerGestureEngineTest {
             viewportWidthPx = 1000f,
             videoDurationMs = 600_000L
         )
-        // 20% swipe across 10-minute video seeks ~24s (comfortably around ~20s per swipe)
-        assertEquals(24_000L, seekDelta)
+        // 20% swipe across 10-minute video seeks 60s (5 min full-width scrubbing speed)
+        assertEquals(60_000L, seekDelta)
+
+        // Full-width swipe across a long video spans 4.5 to 5 minutes (270s - 300s)
+        val fullSwipeLong = PlayerGestureEngine.computeHorizontalSwipeSeekDeltaMs(
+            cumulativeDxPx = 1000f,
+            viewportWidthPx = 1000f,
+            videoDurationMs = 3_600_000L
+        )
+        assertTrue(fullSwipeLong in 270_000L..300_000L)
+
+        // Full-width swipe on a 7-minute video scales inside 4.5-5 min (273s)
+        val fullSwipeMedium = PlayerGestureEngine.computeHorizontalSwipeSeekDeltaMs(
+            cumulativeDxPx = 1000f,
+            viewportWidthPx = 1000f,
+            videoDurationMs = 420_000L
+        )
+        assertEquals(273_000L, fullSwipeMedium)
     }
 
     @Test

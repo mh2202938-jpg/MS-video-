@@ -113,6 +113,7 @@ import com.example.i18n.AppLanguage
 import com.example.i18n.LocalAppStrings
 import com.example.i18n.stringsFor
 import com.example.notice.RemoteAppNotice
+import com.example.player.StreamingQualityCap
 import com.example.sleepguard.SleepGuardManager
 import com.example.ui.components.AppNoticeDialog
 import com.example.ui.components.CastToTvDialog
@@ -258,9 +259,15 @@ fun MsPlayerApp(
     var pendingExportNotice by remember { mutableStateOf<RemoteAppNotice?>(null) }
     var pickedAdminFileName by remember { mutableStateOf<String?>(null) }
     var pickedAdminFileUri by remember { mutableStateOf<String?>(null) }
-    var showWelcomeSplash by rememberSaveable { mutableStateOf(pendingExternalUri == null) }
+    val restoredSnapshotOnEntry = remember {
+        if (pendingExternalUri == null) viewModel.getRestoredSessionSnapshot() else null
+    }
+    var showWelcomeSplash by rememberSaveable {
+        mutableStateOf(pendingExternalUri == null && restoredSnapshotOnEntry?.route != Routes.VIDEO_PLAYER)
+    }
     var showExitConfirmDialog by remember { mutableStateOf(false) }
     var permissionCheckTick by remember { mutableIntStateOf(0) }
+    var didRestoreSession by rememberSaveable { mutableStateOf(false) }
 
     // Automatically check for a Remote Notice (Announcements & Verified Smart Updates) when the app opens
     LaunchedEffect(Unit) {
@@ -438,9 +445,34 @@ fun MsPlayerApp(
     val showPrimaryBottomBar = currentRoute in PRIMARY_TAB_ROUTES
 
     LaunchedEffect(currentRoute) {
+        viewModel.saveLastSafeRoute(currentRoute)
         onActivePlayerRouteChanged(currentRoute == Routes.VIDEO_PLAYER)
         if (currentRoute == Routes.MUSIC && hasAudioPermission && audioTracks.isEmpty()) {
             viewModel.refreshDeviceAudio(silent = true)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (!didRestoreSession) {
+            didRestoreSession = true
+            val snap = restoredSnapshotOnEntry
+            if (snap != null && pendingExternalUri == null && currentVideoUri == null) {
+                when {
+                    snap.route == Routes.VIDEO_PLAYER && snap.playbackUri != null -> {
+                        viewModel.restoreSessionPlayback(snap)
+                        runCatching { navController.navigate(Routes.VIDEO_PLAYER) { launchSingleTop = true } }
+                    }
+                    snap.route in setOf(Routes.MUSIC, Routes.ONLINE, Routes.MORE, Routes.TRANSFER, Routes.SETTINGS) -> {
+                        runCatching {
+                            navController.navigate(snap.route) {
+                                popUpTo(navController.graph.findStartDestination().id) { saveState = true }
+                                launchSingleTop = true
+                                restoreState = true
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -490,6 +522,24 @@ fun MsPlayerApp(
     fun launchPlayer(video: VideoRecordEntity) {
         ensureNotificationPermission()
         viewModel.openVideo(video)
+        safeNavigate(Routes.VIDEO_PLAYER)
+    }
+
+    fun launchDownloadedItem(dl: com.example.data.DownloadedVideoEntity) {
+        val isAudio = dl.mimeType.startsWith("audio/", ignoreCase = true) ||
+            dl.localUri.substringBefore('?').substringAfterLast('.', "").lowercase() in
+            setOf("mp3", "m4a", "aac", "flac", "ogg", "opus", "wav", "wma")
+        ensureNotificationPermission()
+        viewModel.openVideo(
+            VideoRecordEntity(
+                uri = dl.localUri,
+                title = dl.title,
+                folderName = if (isAudio) "MS Player Audio" else "MS Player Downloads",
+                sizeBytes = dl.sizeBytes,
+                mimeType = dl.mimeType
+            ),
+            startAudioOnly = isAudio
+        )
         safeNavigate(Routes.VIDEO_PLAYER)
     }
 
@@ -678,6 +728,9 @@ fun MsPlayerApp(
                                     onDeleteMultipleVideos = viewModel::requestDeleteMultipleVideos,
                                     onMoveVideoToTrash = viewModel::moveVideoToTrash,
                                     onMoveMultipleVideosToTrash = viewModel::moveMultipleVideosToTrash,
+                                    onRemoveFromRecent = viewModel::removeFromRecentHistory,
+                                    onRemoveMultipleFromRecent = viewModel::removeMultipleFromRecentHistory,
+                                    onClearAllRecent = viewModel::clearWatchHistory,
                                     trashedCount = trashedVideos.size,
                                     onOpenTrashBin = { showTrashBinDialog = true },
                                     videoPlaylists = videoPlaylists,
@@ -841,17 +894,7 @@ fun MsPlayerApp(
                                         viewModel.playMusicTrack(list, idx)
                                         navigateTab(Routes.MUSIC)
                                     },
-                                    onPlayDownloadedVideo = { dl ->
-                                        launchPlayer(
-                                            VideoRecordEntity(
-                                                uri = dl.localUri,
-                                                title = dl.title,
-                                                folderName = "MS Player Downloads",
-                                                sizeBytes = dl.sizeBytes,
-                                                mimeType = dl.mimeType
-                                            )
-                                        )
-                                    },
+                                    onPlayDownloadedVideo = ::launchDownloadedItem,
                                     onSubmitAdminTrigger = { rawQuery ->
                                         if (viewModel.matchesAdminSearchTrigger(rawQuery)) {
                                             if (viewModel.refreshAdminSession()) {
@@ -921,17 +964,7 @@ fun MsPlayerApp(
                                     onResumeDownload = viewModel::resumeVideoDownload,
                                     onCancelDownload = viewModel::cancelVideoDownload,
                                     onDismissDownload = viewModel::dismissVideoDownload,
-                                    onPlayDownloadedVideo = { dl ->
-                                        launchPlayer(
-                                            VideoRecordEntity(
-                                                uri = dl.localUri,
-                                                title = dl.title,
-                                                folderName = "MS Player Downloads",
-                                                sizeBytes = dl.sizeBytes,
-                                                mimeType = dl.mimeType
-                                            )
-                                        )
-                                    },
+                                    onPlayDownloadedVideo = ::launchDownloadedItem,
                                     onMoveDownloadedToVault = { dl ->
                                         if (!vaultState.isConfigured) {
                                             uiScope.launch {
@@ -955,7 +988,10 @@ fun MsPlayerApp(
                                     onDeleteDownloadedRecord = viewModel::removeDownloadedFromList,
                                     onPlayRecord = ::launchPlayer,
                                     onToggleFavorite = viewModel::toggleFavorite,
-                                    onDeleteRecord = { viewModel.removeOnlineLinkOnly(it.uri) }
+                                    onDeleteRecord = { viewModel.removeOnlineLinkOnly(it.uri) },
+                                    onDeleteMultipleRecords = { list -> viewModel.removeMultipleOnlineLinks(list.map { it.uri }) },
+                                    streamingQualityCap = StreamingQualityCap.fromName(prefs.streamingQualityCapName),
+                                    onStreamingQualityCapChange = viewModel::setStreamingQualityCap
                                 )
                             }
 
@@ -1098,6 +1134,7 @@ fun MsPlayerApp(
                             composable(Routes.VIDEO_PLAYER) {
                                 val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
                                 val sleepGuardState by viewModel.sleepGuardState.collectAsStateWithLifecycle()
+                                val isCurrentFavorite by viewModel.currentVideoIsFavorite.collectAsStateWithLifecycle()
                                 VideoPlayerScreen(
                                     playbackState = playbackState,
                                     sleepGuardState = sleepGuardState,
@@ -1165,7 +1202,15 @@ fun MsPlayerApp(
                                             targetTranscodeHeight = targetTranscodeHeight,
                                             isAudioOnly = isAudioOnly
                                         )
-                                    }
+                                    },
+                                    isFavorite = isCurrentFavorite,
+                                    onToggleFavorite = viewModel::toggleCurrentVideoFavorite,
+                                    onShareVideo = viewModel::shareCurrentVideo,
+                                    onPlayQueueItem = viewModel::playQueueItemAt,
+                                    onSetRepeatMode = viewModel::setRepeatMode,
+                                    onToggleShuffleMode = viewModel::toggleShuffleMode,
+                                    onQuickSetSleepTimer = viewModel::quickSetSleepGuardTimer,
+                                    onStreamingQualityCapChange = viewModel::setStreamingQualityCap
                                 )
                             }
                         }

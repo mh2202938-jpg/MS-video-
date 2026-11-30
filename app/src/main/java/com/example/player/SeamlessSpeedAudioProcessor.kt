@@ -14,131 +14,185 @@ import java.nio.ByteOrder
 import kotlin.math.abs
 
 /**
- * Always-active speed/pitch AudioProcessor wrapping Media3's [SonicAudioProcessor].
+ * Always-active, zero-drop speed/pitch AudioProcessor wrapping Media3's [SonicAudioProcessor].
  *
- * Why this eliminates the millisecond audio cutout on 2x hold & release:
- * - Android's `AudioTrack.setPlaybackParams` forces AudioFlinger to tear down and re-route the
- *   audio track on `1.0x <-> 2.0x` transitions on many devices (~100-250ms audio drop).
- * - Media3's default [SonicAudioProcessor] flips `isActive()` from `false -> true -> false`
- *   across `1.0x <-> 2.0x`, causing `DefaultAudioSink` to flush the pipeline.
- * - By keeping `isActive() == true` continuously (passing 1.0x PCM straight through with zero
- *   flush and switching immediately to Sonic time-stretch at != 1.0x), `AudioTrack` stays open
- *   and uninterrupted at native sample rate with zero silence gap on both press and release.
+ * Why this eliminates the brief audio pause/cutout on 1x <-> 1.5x <-> 2x <-> 4x speed switches:
+ * 1. Keeps `isActive() == true` at all times so `DefaultAudioSink` never tears down or flushes
+ *    the hardware `AudioTrack` across speed transitions.
+ * 2. Before recreating Sonic on a speed/pitch change while time-stretching is active, cleanly
+ *    drains all buffered Sonic samples via `queueEndOfStream()` + `getOutput()` into an ordered
+ *    FIFO queue (`pendingOutputQueue`) instead of discarding them with an un-drained `sonic.flush()`.
+ * 3. Emits queued drained samples ahead of any subsequent passthrough or new-speed buffers so
+ *    there is zero silence gap, zero frame loss, and continuous A/V sync.
  */
 @OptIn(UnstableApi::class)
 internal class SeamlessSpeedAudioProcessor : AudioProcessor {
 
+    private val lock = Any()
     private val sonic = SonicAudioProcessor()
     private var activeFormat: AudioFormat = AudioFormat.NOT_SET
+    @Volatile
     private var currentSpeed: Float = 1.0f
+    @Volatile
     private var currentPitch: Float = 1.0f
-    private var stagingBuffer: ByteBuffer = AudioProcessor.EMPTY_BUFFER
-    private var passthroughOutput: ByteBuffer = AudioProcessor.EMPTY_BUFFER
+    private val pendingOutputQueue = ArrayDeque<ByteBuffer>()
     private var inputEnded: Boolean = false
 
-    private fun isTimeStretching(): Boolean {
-        return abs(currentSpeed - 1.0f) >= 0.0001f || abs(currentPitch - 1.0f) >= 0.0001f
+    private fun isTimeStretching(
+        speed: Float = currentSpeed,
+        pitch: Float = currentPitch
+    ): Boolean {
+        return abs(speed - 1.0f) >= 0.0001f || abs(pitch - 1.0f) >= 0.0001f
+    }
+
+    private fun drainSonicIntoQueueLocked() {
+        if (activeFormat == AudioFormat.NOT_SET || !sonic.isActive) return
+        sonic.queueEndOfStream()
+        while (true) {
+            val out = sonic.getOutput()
+            if (!out.hasRemaining()) break
+            val copy = ByteBuffer.allocateDirect(out.remaining()).order(ByteOrder.nativeOrder())
+            copy.put(out)
+            copy.flip()
+            pendingOutputQueue.addLast(copy)
+        }
     }
 
     fun setSpeed(speed: Float) {
-        val clamped = speed.coerceIn(0.25f, 4.0f)
-        if (abs(currentSpeed - clamped) < 0.0001f) return
-        currentSpeed = clamped
-        sonic.setSpeed(clamped)
-        if (activeFormat != AudioFormat.NOT_SET && isTimeStretching()) {
-            // Synchronously initialize/update Sonic for the new speed without flushing AudioTrack
-            sonic.flush()
+        synchronized(lock) {
+            val clamped = speed.coerceIn(0.25f, 4.0f)
+            if (abs(currentSpeed - clamped) < 0.0001f) return
+            val wasStretching = isTimeStretching()
+            if (wasStretching && activeFormat != AudioFormat.NOT_SET) {
+                drainSonicIntoQueueLocked()
+            }
+            currentSpeed = clamped
+            sonic.setSpeed(clamped)
+            if (activeFormat != AudioFormat.NOT_SET && isTimeStretching()) {
+                sonic.flush()
+            } else if (wasStretching && activeFormat != AudioFormat.NOT_SET) {
+                // Returning to 1.0x after draining Sonic: ensure Sonic is reset cleanly at 1.0x
+                sonic.flush()
+            }
         }
     }
 
     fun setPitch(pitch: Float) {
-        val clamped = pitch.coerceIn(0.25f, 4.0f)
-        if (abs(currentPitch - clamped) < 0.0001f) return
-        currentPitch = clamped
-        sonic.setPitch(clamped)
-        if (activeFormat != AudioFormat.NOT_SET && isTimeStretching()) {
-            sonic.flush()
+        synchronized(lock) {
+            val clamped = pitch.coerceIn(0.25f, 4.0f)
+            if (abs(currentPitch - clamped) < 0.0001f) return
+            val wasStretching = isTimeStretching()
+            if (wasStretching && activeFormat != AudioFormat.NOT_SET) {
+                drainSonicIntoQueueLocked()
+            }
+            currentPitch = clamped
+            sonic.setPitch(clamped)
+            if (activeFormat != AudioFormat.NOT_SET) {
+                sonic.flush()
+            }
         }
     }
 
     fun getMediaDuration(playoutDuration: Long): Long {
-        return if (isTimeStretching() && sonic.isActive) {
-            sonic.getMediaDuration(playoutDuration)
-        } else {
-            playoutDuration
+        synchronized(lock) {
+            return if (isTimeStretching() && sonic.isActive) {
+                sonic.getMediaDuration(playoutDuration)
+            } else {
+                playoutDuration
+            }
         }
     }
 
     override fun configure(inputAudioFormat: AudioFormat): AudioFormat {
-        if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT) {
-            throw UnhandledAudioFormatException(inputAudioFormat)
+        synchronized(lock) {
+            if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT) {
+                throw UnhandledAudioFormatException(inputAudioFormat)
+            }
+            val configured = sonic.configure(inputAudioFormat)
+            activeFormat = configured
+            pendingOutputQueue.clear()
+            return configured
         }
-        val configured = sonic.configure(inputAudioFormat)
-        activeFormat = configured
-        return configured
     }
 
     override fun isActive(): Boolean = activeFormat != AudioFormat.NOT_SET
 
     override fun queueInput(inputBuffer: ByteBuffer) {
-        if (!inputBuffer.hasRemaining()) return
-        if (isTimeStretching()) {
-            sonic.queueInput(inputBuffer)
-        } else {
-            val count = inputBuffer.remaining()
-            if (stagingBuffer.capacity() < count) {
-                stagingBuffer = ByteBuffer.allocateDirect(count).order(ByteOrder.nativeOrder())
-            } else {
-                stagingBuffer.clear()
+        synchronized(lock) {
+            if (!inputBuffer.hasRemaining()) return
+            if (LiveAudioCaptureBuffer.isEnabled && activeFormat != AudioFormat.NOT_SET) {
+                LiveAudioCaptureBuffer.onPcm16Input(
+                    inputBuffer = inputBuffer,
+                    sampleRate = activeFormat.sampleRate,
+                    channelCount = activeFormat.channelCount
+                )
             }
-            stagingBuffer.put(inputBuffer)
-            stagingBuffer.flip()
-            passthroughOutput = stagingBuffer
+            if (isTimeStretching()) {
+                sonic.queueInput(inputBuffer)
+            } else {
+                val count = inputBuffer.remaining()
+                val copy = ByteBuffer.allocateDirect(count).order(ByteOrder.nativeOrder())
+                copy.put(inputBuffer)
+                copy.flip()
+                pendingOutputQueue.addLast(copy)
+            }
         }
     }
 
     override fun queueEndOfStream() {
-        inputEnded = true
-        if (isTimeStretching()) {
-            sonic.queueEndOfStream()
+        synchronized(lock) {
+            inputEnded = true
+            if (isTimeStretching()) {
+                sonic.queueEndOfStream()
+            }
         }
     }
 
     override fun getOutput(): ByteBuffer {
-        if (passthroughOutput.hasRemaining()) {
-            val out = passthroughOutput
-            passthroughOutput = AudioProcessor.EMPTY_BUFFER
-            return out
-        }
-        return if (isTimeStretching()) {
-            sonic.getOutput()
-        } else {
-            AudioProcessor.EMPTY_BUFFER
+        synchronized(lock) {
+            while (pendingOutputQueue.isNotEmpty()) {
+                val head = pendingOutputQueue.first()
+                if (head.hasRemaining()) {
+                    pendingOutputQueue.removeFirst()
+                    return head
+                }
+                pendingOutputQueue.removeFirst()
+            }
+            return if (isTimeStretching()) {
+                sonic.getOutput()
+            } else {
+                AudioProcessor.EMPTY_BUFFER
+            }
         }
     }
 
     override fun isEnded(): Boolean {
-        return if (isTimeStretching()) {
-            inputEnded && !passthroughOutput.hasRemaining() && sonic.isEnded
-        } else {
-            inputEnded && !passthroughOutput.hasRemaining()
+        synchronized(lock) {
+            return if (isTimeStretching()) {
+                inputEnded && pendingOutputQueue.isEmpty() && sonic.isEnded
+            } else {
+                inputEnded && pendingOutputQueue.isEmpty()
+            }
         }
     }
 
     override fun flush() {
-        passthroughOutput = AudioProcessor.EMPTY_BUFFER
-        inputEnded = false
-        sonic.flush()
+        synchronized(lock) {
+            pendingOutputQueue.clear()
+            inputEnded = false
+            sonic.flush()
+        }
     }
 
     override fun reset() {
-        currentSpeed = 1.0f
-        currentPitch = 1.0f
-        activeFormat = AudioFormat.NOT_SET
-        stagingBuffer = AudioProcessor.EMPTY_BUFFER
-        passthroughOutput = AudioProcessor.EMPTY_BUFFER
-        inputEnded = false
-        sonic.reset()
+        synchronized(lock) {
+            currentSpeed = 1.0f
+            currentPitch = 1.0f
+            activeFormat = AudioFormat.NOT_SET
+            pendingOutputQueue.clear()
+            inputEnded = false
+            sonic.reset()
+        }
     }
 }
 

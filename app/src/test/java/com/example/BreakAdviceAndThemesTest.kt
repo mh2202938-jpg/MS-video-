@@ -64,4 +64,22 @@ class BreakAdviceAndThemesTest {
         assertEquals(VideoDisplayMode.FOLDERS, VideoDisplayMode.GRID.next())
         assertEquals(VideoDisplayMode.LIST, VideoDisplayMode.FOLDERS.next())
     }
+
+    @Test
+    fun appThemePreset_includesAll12ThemesAndRoundTripsCodes() {
+        val presets = com.example.ui.theme.AppThemePreset.entries
+        assertEquals(12, presets.size)
+        presets.forEach { preset ->
+            assertEquals(preset, com.example.ui.theme.AppThemePreset.fromCode(preset.code))
+        }
+        assertTrue(presets.contains(com.example.ui.theme.AppThemePreset.AMOLED_CYBER))
+        assertTrue(presets.contains(com.example.ui.theme.AppThemePreset.SAKURA_NEON))
+        assertTrue(presets.contains(com.example.ui.theme.AppThemePreset.MATRIX_GREEN))
+        assertTrue(presets.contains(com.example.ui.theme.AppThemePreset.VELVET_RUBY))
+        assertTrue(presets.contains(com.example.ui.theme.AppThemePreset.ARCTIC_FROST))
+        assertEquals(
+            com.example.ui.theme.AppThemePreset.OBSIDIAN_VIOLET,
+            com.example.ui.theme.AppThemePreset.fromCode("nonexistent_theme")
+        )
+    }
 }

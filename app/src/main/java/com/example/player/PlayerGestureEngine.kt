@@ -235,7 +235,8 @@ object PlayerGestureEngine {
 
     /**
      * Converts a horizontal swipe distance into seek delta in milliseconds.
-     * Responsive sensitivity: a comfortable ~20-30% thumb swipe seeks ~20 seconds smoothly.
+     * Responsive fast-scrubbing sensitivity: a full-width horizontal swipe covers 4.5 to 5 minutes
+     * (270,000ms - 300,000ms) smoothly, clamped appropriately for very short clips.
      */
     fun computeHorizontalSwipeSeekDeltaMs(
         cumulativeDxPx: Float,
@@ -244,9 +245,9 @@ object PlayerGestureEngine {
     ): Long {
         val width = viewportWidthPx.coerceAtLeast(240f)
         val fullWidthWindowMs = if (videoDurationMs > 0L) {
-            minOf(120_000L, maxOf(45_000L, (videoDurationMs * 0.55).toLong()))
+            minOf(300_000L, maxOf(270_000L, (videoDurationMs * 0.65).toLong())).coerceAtMost(videoDurationMs)
         } else {
-            90_000L
+            285_000L
         }
         return ((cumulativeDxPx / width) * fullWidthWindowMs).toLong()
     }

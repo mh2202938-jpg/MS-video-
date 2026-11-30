@@ -54,7 +54,8 @@ data class UserPreferences(
     val audioPlayerTheme: AudioPlayerTheme = AudioPlayerTheme.SPINNING_VINYL,
     val videoDisplayMode: VideoDisplayMode = VideoDisplayMode.LIST,
     val videoSortOptionCode: String = "RECENT",
-    val videoHomeTab: Int = 0
+    val videoHomeTab: Int = 0,
+    val streamingQualityCapName: String = "AUTO"
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -92,6 +93,7 @@ class UserPreferencesRepository(private val context: Context) {
         val VIDEO_DISPLAY_MODE = stringPreferencesKey("video_display_mode")
         val VIDEO_SORT_OPTION = stringPreferencesKey("video_sort_option")
         val VIDEO_HOME_TAB = intPreferencesKey("video_home_tab")
+        val STREAMING_QUALITY_CAP = stringPreferencesKey("streaming_quality_cap")
     }
 
     private val syncPrefs by lazy {
@@ -192,9 +194,86 @@ class UserPreferencesRepository(private val context: Context) {
                 prefs[Keys.VIDEO_DISPLAY_MODE] ?: syncPrefs.getString("video_display_mode", null)
             ),
             videoSortOptionCode = prefs[Keys.VIDEO_SORT_OPTION] ?: getSavedVideoSortOptionCodeSync(),
-            videoHomeTab = (prefs[Keys.VIDEO_HOME_TAB] ?: getSavedVideoHomeTabSync()).coerceIn(0, 3)
+            videoHomeTab = (prefs[Keys.VIDEO_HOME_TAB] ?: getSavedVideoHomeTabSync()).coerceIn(0, 3),
+            streamingQualityCapName = prefs[Keys.STREAMING_QUALITY_CAP]
+                ?: syncPrefs.getString("streaming_quality_cap", "AUTO")
+                ?: "AUTO"
         )
     }
+
+    data class RestoredSessionSnapshot(
+        val route: String,
+        val playbackUri: String?,
+        val playbackTitle: String,
+        val playbackFolder: String,
+        val playbackSizeBytes: Long,
+        val playbackMimeType: String,
+        val playbackIsOnline: Boolean,
+        val playbackReferer: String?,
+        val playbackPositionMs: Long,
+        val playbackAudioOnly: Boolean
+    )
+
+    fun saveLastSafeRouteSync(route: String) {
+        if (route == "vault") return
+        syncPrefs.edit().putString("session_last_route", route).apply()
+    }
+
+    fun getLastSafeRouteSync(): String? =
+        syncPrefs.getString("session_last_route", null)?.takeIf { it.isNotBlank() && it != "vault" }
+
+    fun saveActivePlaybackSessionSync(
+        uri: String,
+        title: String,
+        folderName: String,
+        sizeBytes: Long,
+        mimeType: String,
+        isOnline: Boolean,
+        customReferer: String?,
+        positionMs: Long,
+        isAudioOnly: Boolean,
+        isVault: Boolean
+    ) {
+        if (isVault || uri.startsWith("msvault://")) return
+        syncPrefs.edit()
+            .putString("session_pb_uri", uri)
+            .putString("session_pb_title", title)
+            .putString("session_pb_folder", folderName)
+            .putLong("session_pb_size", sizeBytes)
+            .putString("session_pb_mime", mimeType)
+            .putBoolean("session_pb_online", isOnline)
+            .putString("session_pb_referer", customReferer ?: "")
+            .putLong("session_pb_pos", positionMs.coerceAtLeast(0L))
+            .putBoolean("session_pb_audio_only", isAudioOnly)
+            .apply()
+    }
+
+    fun clearActivePlaybackSessionSync() {
+        syncPrefs.edit()
+            .remove("session_pb_uri")
+            .remove("session_pb_pos")
+            .apply()
+    }
+
+    fun getRestoredSessionSnapshotSync(): RestoredSessionSnapshot? {
+        val route = getLastSafeRouteSync() ?: return null
+        val pbUri = syncPrefs.getString("session_pb_uri", null)?.takeIf { it.isNotBlank() }
+        return RestoredSessionSnapshot(
+            route = route,
+            playbackUri = pbUri,
+            playbackTitle = syncPrefs.getString("session_pb_title", "") ?: "",
+            playbackFolder = syncPrefs.getString("session_pb_folder", "") ?: "",
+            playbackSizeBytes = syncPrefs.getLong("session_pb_size", 0L),
+            playbackMimeType = syncPrefs.getString("session_pb_mime", "video/mp4") ?: "video/mp4",
+            playbackIsOnline = syncPrefs.getBoolean("session_pb_online", false),
+            playbackReferer = syncPrefs.getString("session_pb_referer", null)?.takeIf { it.isNotBlank() },
+            playbackPositionMs = syncPrefs.getLong("session_pb_pos", 0L),
+            playbackAudioOnly = syncPrefs.getBoolean("session_pb_audio_only", false)
+        )
+    }
+
+    fun getSavedStreamingQualityCapNameSync(): String =
+        syncPrefs.getString("streaming_quality_cap", "AUTO") ?: "AUTO"
 
     suspend fun setDarkTheme(enabled: Boolean) {
         syncPrefs.edit().putBoolean("dark_theme", enabled).apply()
@@ -375,6 +454,13 @@ class UserPreferencesRepository(private val context: Context) {
         saveVideoHomeTabSync(tab)
         context.msPreferencesDataStore.edit { prefs ->
             prefs[Keys.VIDEO_HOME_TAB] = tab.coerceIn(0, 3)
+        }
+    }
+
+    suspend fun setStreamingQualityCapName(name: String) {
+        syncPrefs.edit().putString("streaming_quality_cap", name).apply()
+        context.msPreferencesDataStore.edit { prefs ->
+            prefs[Keys.STREAMING_QUALITY_CAP] = name
         }
     }
 }

@@ -254,6 +254,17 @@ class MediaRepository(
         safFolderVideos.value = safFolderVideos.value.filterNot { it.uri in relatedSet }
     }
 
+    suspend fun clearHistoryForUri(uri: String) {
+        dao.clearHistoryForUri(uri)
+    }
+
+    suspend fun clearHistoryForUris(uris: List<String>) {
+        if (uris.isEmpty()) return
+        uris.chunked(200).forEach { batch ->
+            dao.clearHistoryForUris(batch)
+        }
+    }
+
     suspend fun clearAllHistory() {
         dao.clearLocalHistory()
         dao.clearNonFavoriteOnlineHistory()

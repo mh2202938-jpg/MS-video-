@@ -228,6 +228,51 @@ enum class AppThemePreset(
         previewSecondary = Color(0xFFF97316),
         previewSurface = Color(0xFF100A04)
     ),
+    AMOLED_CYBER(
+        code = "amoled_cyber",
+        displayName = "AMOLED Cyber",
+        subtitle = "True pitch-black OLED battery saver with electric cyan neon",
+        isDark = true,
+        previewPrimary = Color(0xFF00F5D4),
+        previewSecondary = Color(0xFF3A86FF),
+        previewSurface = Color(0xFF000000)
+    ),
+    SAKURA_NEON(
+        code = "sakura_neon",
+        displayName = "Sakura Neon",
+        subtitle = "Velvet night canvas with hot pink sakura & lavender accents",
+        isDark = true,
+        previewPrimary = Color(0xFFEC4899),
+        previewSecondary = Color(0xFFD946EF),
+        previewSurface = Color(0xFF120612)
+    ),
+    MATRIX_GREEN(
+        code = "matrix_green",
+        displayName = "Matrix Neon",
+        subtitle = "Carbon dark theater with lime-mint neon digital contrast",
+        isDark = true,
+        previewPrimary = Color(0xFF84CC16),
+        previewSecondary = Color(0xFF10B981),
+        previewSurface = Color(0xFF050C06)
+    ),
+    VELVET_RUBY(
+        code = "velvet_ruby",
+        displayName = "Velvet Coral",
+        subtitle = "Rich burgundy obsidian with coral flame & violet glow",
+        isDark = true,
+        previewPrimary = Color(0xFFFF6B6B),
+        previewSecondary = Color(0xFFA855F7),
+        previewSurface = Color(0xFF12060A)
+    ),
+    ARCTIC_FROST(
+        code = "arctic_frost",
+        displayName = "Arctic Frost",
+        subtitle = "Clean cool daylight ice with ocean sky & sapphire blue",
+        isDark = false,
+        previewPrimary = Color(0xFF0284C7),
+        previewSecondary = Color(0xFF2563EB),
+        previewSurface = Color(0xFFF0F7FF)
+    ),
     DAYLIGHT_CLEAN(
         code = "daylight_clean",
         displayName = "Daylight Clean",
@@ -368,6 +413,54 @@ private val SunsetGoldColorScheme = ThemeColorMixer.buildMixedColorScheme(
     isDark = true
 )
 
+private val AmoledCyberColorScheme = darkColorScheme(
+    primary = Color(0xFF00F5D4),
+    onPrimary = Color(0xFF001410),
+    primaryContainer = Color(0xFF003D35),
+    onPrimaryContainer = Color(0xFFA7F3D0),
+    secondary = Color(0xFF3A86FF),
+    onSecondary = Color.White,
+    secondaryContainer = Color(0xFF0F2957),
+    onSecondaryContainer = Color(0xFFDBEAFE),
+    tertiary = Color(0xFF8338EC),
+    onTertiary = Color.White,
+    background = Color(0xFF000000),
+    onBackground = InkPrimary,
+    surface = Color(0xFF05070B),
+    onSurface = InkPrimary,
+    surfaceVariant = Color(0xFF0D1118),
+    onSurfaceVariant = InkSecondary,
+    surfaceContainerLowest = Color(0xFF000000),
+    surfaceContainerLow = Color(0xFF05070B),
+    surfaceContainer = Color(0xFF0B0F17),
+    surfaceContainerHigh = Color(0xFF121826),
+    surfaceContainerHighest = Color(0xFF1A2234),
+    outline = Color(0xFF1E293B),
+    outlineVariant = Color(0xFF111827),
+    error = AlertCrimson,
+    onError = Color.White
+)
+
+private val SakuraNeonColorScheme = ThemeColorMixer.buildMixedColorScheme(
+    listOf(0xFFEC4899L, 0xFFD946EFL, 0xFFA855F7L),
+    isDark = true
+)
+
+private val MatrixGreenColorScheme = ThemeColorMixer.buildMixedColorScheme(
+    listOf(0xFF84CC16L, 0xFF10B981L, 0xFF14B8A6L),
+    isDark = true
+)
+
+private val VelvetRubyColorScheme = ThemeColorMixer.buildMixedColorScheme(
+    listOf(0xFFFF6B6BL, 0xFFA855F7L, 0xFFF43F5EL),
+    isDark = true
+)
+
+private val ArcticFrostColorScheme = ThemeColorMixer.buildMixedColorScheme(
+    listOf(0xFF0284C7L, 0xFF2563EBL, 0xFF0EA5E9L),
+    isDark = false
+)
+
 private val MsPlayerLightColorScheme = lightColorScheme(
     primary = DeepPurple,
     onPrimary = Color.White,
@@ -421,6 +514,11 @@ fun MsPlayerTheme(
             AppThemePreset.EMERALD_DARK -> AuroraDarkColorScheme
             AppThemePreset.CRIMSON_CINEMA -> CrimsonCinemaColorScheme
             AppThemePreset.SUNSET_GOLD -> SunsetGoldColorScheme
+            AppThemePreset.AMOLED_CYBER -> AmoledCyberColorScheme
+            AppThemePreset.SAKURA_NEON -> SakuraNeonColorScheme
+            AppThemePreset.MATRIX_GREEN -> MatrixGreenColorScheme
+            AppThemePreset.VELVET_RUBY -> VelvetRubyColorScheme
+            AppThemePreset.ARCTIC_FROST -> ArcticFrostColorScheme
             AppThemePreset.DAYLIGHT_CLEAN -> MsPlayerLightColorScheme
         }
     }

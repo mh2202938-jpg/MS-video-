@@ -38,6 +38,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Bluetooth
@@ -47,6 +48,8 @@ import androidx.compose.material.icons.filled.DeleteSweep
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Pause
@@ -475,6 +478,9 @@ fun FileTransferScreen(
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     item {
+                        TransferTutorialCard(isReceiveTab = false)
+                    }
+                    item {
                         CleanConnectionMethodCard(
                             selectedTransport = transferState.selectedTransport,
                             radioStatus = radioStatus,
@@ -774,6 +780,9 @@ fun FileTransferScreen(
                     contentPadding = PaddingValues(bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    item {
+                        TransferTutorialCard(isReceiveTab = true)
+                    }
                     item {
                         CleanConnectionMethodCard(
                             selectedTransport = transferState.selectedTransport,
@@ -2110,6 +2119,90 @@ private fun QrPairingScannerOverlay(
                 .background(Color.Black.copy(alpha = 0.65f))
         ) {
             Icon(Icons.Filled.Close, contentDescription = "Close scanner", tint = Color.White)
+        }
+    }
+}
+
+@Composable
+private fun TransferTutorialCard(isReceiveTab: Boolean) {
+    var expanded by remember { mutableStateOf(false) }
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = CyberCyan.copy(alpha = 0.08f),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(1.dp, CyberCyan.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(16.dp))
+            .clickable { expanded = !expanded }
+            .testTag(if (isReceiveTab) "transfer_receive_tutorial_card" else "transfer_send_tutorial_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.HelpOutline,
+                    contentDescription = "How to share files",
+                    tint = CyberCyan,
+                    modifier = Modifier.size(20.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (isReceiveTab) "How to Receive Videos & Music" else "How to Send Videos & Music",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = CyberCyan
+                    )
+                    Text(
+                        text = if (expanded) "Tap to hide step-by-step guide" else "Tap to view step-by-step tutorial",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Icon(
+                    imageVector = if (expanded) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                    contentDescription = if (expanded) "Collapse tutorial" else "Expand tutorial",
+                    tint = CyberCyan
+                )
+            }
+
+            if (expanded) {
+                HorizontalDivider(color = CyberCyan.copy(alpha = 0.25f))
+                val steps = if (isReceiveTab) {
+                    listOf(
+                        "1. Open MS Player on both phones and turn on Wi-Fi (or Hotspot) / Bluetooth.",
+                        "2. Choose the same Connection Method (Hotspot, Wi-Fi Direct, Local Wi-Fi, or Bluetooth).",
+                        "3. Tap 'Start Receiving' below to show your QR Code and 6-digit Pairing Code.",
+                        "4. Ask the sender to open Send tab -> select videos/audio -> tap 'Scan QR' or 'Find Nearby'.",
+                        "5. Keep both phones nearby until done. Files save automatically to Movies/MS Player Received or Music/MS Player Received."
+                    )
+                } else {
+                    listOf(
+                        "1. Ask the receiver to open File Transfer -> Receive tab and tap 'Start Receiving'.",
+                        "2. Select your Connection Method (Hotspot or Wi-Fi Direct is fastest for large 4K videos; zero mobile MB used).",
+                        "3. Tap 'Select' under Step 1 to pick any videos or music tracks you want to send.",
+                        "4. Tap 'Scan QR' (recommended) and point your camera at the receiver's QR Code, or tap 'Find Nearby'.",
+                        "5. Transfer starts automatically with live speed, pause/resume support, and SHA-256 verification."
+                    )
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    steps.forEach { step ->
+                        Text(
+                            text = step,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            lineHeight = 18.sp
+                        )
+                    }
+                }
+            }
         }
     }
 }

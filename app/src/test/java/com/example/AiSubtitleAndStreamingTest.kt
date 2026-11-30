@@ -37,4 +37,40 @@ class AiSubtitleAndStreamingTest {
         assertFalse(OnDeviceAiTranslator.isLikelyEnglishLatinSample("আমি তোমাকে ভালোবাসি"))
         assertFalse(OnDeviceAiTranslator.isLikelyEnglishLatinSample("こんにちは、元気ですか"))
     }
+
+    @Test
+    fun voiceAiMode_isLiveAndLiveAudioCaptureBuffer_capturesAndExtractsMono16kPcm() {
+        assertEquals("Voice AI", com.example.ai.AiSubtitleMode.AI_TRANSLATE.label)
+        assertFalse(com.example.ai.AiSubtitleMode.AI_TRANSLATE.description.contains("Coming Soon", ignoreCase = true))
+
+        val uri = "https://stream.example.com/live/playlist.m3u8"
+        com.example.player.LiveAudioCaptureBuffer.setSession(uri, enabled = true)
+        com.example.player.LiveAudioCaptureBuffer.updatePlaybackPosition(uri, 12_000L)
+
+        // Feed 4 seconds of 48kHz stereo 16-bit PCM into LiveAudioCaptureBuffer
+        val sampleRate = 48_000
+        val channels = 2
+        val frames = sampleRate * 4
+        val buf = java.nio.ByteBuffer.allocateDirect(frames * channels * 2).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until frames) {
+            val s = ((i % 200) * 100).toShort()
+            buf.putShort(s)
+            buf.putShort(s)
+        }
+        buf.flip()
+        val initialPos = buf.position()
+
+        com.example.player.LiveAudioCaptureBuffer.onPcm16Input(buf, sampleRate, channels)
+        // Must NEVER mutate caller ByteBuffer position
+        assertEquals(initialPos, buf.position())
+
+        val extracted = com.example.player.LiveAudioCaptureBuffer.extractCapturedWavSegment(uri)
+        assertTrue(extracted != null)
+        assertEquals(16_000, extracted!!.sampleRate)
+        assertTrue(extracted.actualDurationMs >= 3_000L)
+        assertTrue(extracted.pcm16Bytes.isNotEmpty())
+
+        com.example.player.LiveAudioCaptureBuffer.setSession(null, enabled = false)
+        assertNull(com.example.player.LiveAudioCaptureBuffer.extractCapturedWavSegment(uri))
+    }
 }

@@ -289,7 +289,7 @@ class MainActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
-        wasInPipSession = false
+        wasInPipSession = isInPictureInPictureMode
         applyImmersiveVideoFullscreen(isOnVideoPlayerRoute && !isInPipState)
         if (isOnVideoPlayerRoute && !isInPipState) {
             val shouldResume = wasVideoPlayingBeforeStop
@@ -318,7 +318,7 @@ class MainActivity : FragmentActivity() {
         runCatching {
             val prefs = viewModel.preferences.value
             val pb = PlayerManager.state.value
-            if (wasInPipSession) {
+            if (wasInPipSession && !isChangingConfigurations) {
                 // On Android 12-16, tapping Close (X) or swiping away the floating Home Screen PiP
                 // window triggers onStop() while isInPictureInPictureMode may still be true.
                 // Stopping here guarantees the video ALWAYS turns off immediately when crossed off!
@@ -326,7 +326,7 @@ class MainActivity : FragmentActivity() {
                 wasVideoPlayingBeforeStop = false
                 isInPipState = false
                 PlayerManager.stopVideoPlayback(applicationContext)
-            } else if (!isInPictureInPictureMode) {
+            } else if (!isInPictureInPictureMode && !isChangingConfigurations) {
                 // User left app without PiP (e.g. paused video or pressed Home with PiP off) -> do NOT keep playing!
                 val keepPlayingInBg = prefs.backgroundPlaybackEnabled || pb.isAudioOnlyMode
                 if (!keepPlayingInBg) {

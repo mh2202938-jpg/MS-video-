@@ -18,6 +18,26 @@ enum class VideoDecoderMode(val badge: String, val label: String) {
     SW("SW", "SW (FFmpeg/VLC Engine)")
 }
 
+enum class StreamingQualityCap(
+    val maxHeight: Int,
+    val maxWidth: Int,
+    val shortLabel: String,
+    val subtitle: String
+) {
+    AUTO(0, 0, "Auto (4K)", "Full original quality up to 4K UHD"),
+    P1080(1080, 1920, "1080p", "Full HD crisp streaming"),
+    P720(720, 1280, "720p", "HD balanced quality"),
+    P480(480, 854, "480p", "SD data saver"),
+    P360(360, 640, "360p", "Low data mode (~50% less MB)"),
+    P240(240, 426, "240p", "Ultra data saver"),
+    P144(144, 256, "144p", "Minimum data usage");
+
+    companion object {
+        fun fromName(name: String?): StreamingQualityCap =
+            entries.firstOrNull { it.name.equals(name, ignoreCase = true) } ?: AUTO
+    }
+}
+
 data class MediaTrackOption(
     val id: String,
     val label: String,
@@ -50,6 +70,7 @@ data class PlaybackState(
     val audioTracks: List<MediaTrackOption> = emptyList(),
     val videoQualityTracks: List<MediaTrackOption> = emptyList(),
     val isAutoVideoQuality: Boolean = true,
+    val streamingQualityCap: StreamingQualityCap = StreamingQualityCap.AUTO,
     val embeddedSubtitleTracks: List<MediaTrackOption> = emptyList(),
     val subtitlesEnabled: Boolean = true,
     val useExternalSubtitle: Boolean = false,
@@ -67,6 +88,8 @@ data class PlaybackState(
     val hasPreviousInQueue: Boolean = false,
     val queueIndex: Int = -1,
     val queueSize: Int = 0,
+    val repeatMode: Int = 0, // 0 = Normal, 1 = Repeat One, 2 = Repeat All
+    val shuffleEnabled: Boolean = false,
     val isSoftwareDecoderActive: Boolean = false,
     val decoderMode: VideoDecoderMode = VideoDecoderMode.HW,
     val useVlcSoftwareEngine: Boolean = false,

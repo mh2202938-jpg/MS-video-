@@ -160,6 +160,9 @@ fun LocalVideosScreen(
     onDeleteMultipleVideos: (List<VideoRecordEntity>) -> Unit = { list -> list.forEach(onDeleteOriginalVideo) },
     onMoveVideoToTrash: (VideoRecordEntity) -> Unit = onDeleteOriginalVideo,
     onMoveMultipleVideosToTrash: (List<VideoRecordEntity>) -> Unit = onDeleteMultipleVideos,
+    onRemoveFromRecent: (VideoRecordEntity) -> Unit = onDeleteOriginalVideo,
+    onRemoveMultipleFromRecent: (List<VideoRecordEntity>) -> Unit = onDeleteMultipleVideos,
+    onClearAllRecent: () -> Unit = {},
     trashedCount: Int = 0,
     onOpenTrashBin: () -> Unit = {},
     videoPlaylists: List<VideoPlaylist> = emptyList(),
@@ -209,6 +212,7 @@ fun LocalVideosScreen(
     var selectedUris by remember { mutableStateOf<Set<String>>(emptySet()) }
     var showBatchDeleteConfirm by remember { mutableStateOf(false) }
     var showBatchPlaylistDialog by remember { mutableStateOf(false) }
+    var showClearRecentConfirm by remember { mutableStateOf(false) }
     val isSelectionMode = selectedUris.isNotEmpty()
     val mainListState = rememberLazyListState()
 
@@ -318,7 +322,11 @@ fun LocalVideosScreen(
                         ) {
                             Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.size(4.dp))
-                            Text(strings.deleteAction, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                            Text(
+                                text = if (activeTab == 3) "Remove" else strings.deleteAction,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp
+                            )
                         }
                     }
 
@@ -341,15 +349,17 @@ fun LocalVideosScreen(
                             selectedUris = emptySet()
                             if (list.isNotEmpty()) onPlaySelectedVideos(list)
                         }
-                        MultiSelectActionChip(
-                            label = strings.vaultTitle,
-                            icon = Icons.Filled.Lock,
-                            accent = NeonViolet,
-                            testTag = "multi_select_lock_btn"
-                        ) {
-                            val list = selectedVideosNow
-                            selectedUris = emptySet()
-                            if (list.isNotEmpty()) onMoveSelectedToVault(list)
+                        if (activeTab != 3) {
+                            MultiSelectActionChip(
+                                label = strings.vaultTitle,
+                                icon = Icons.Filled.Lock,
+                                accent = NeonViolet,
+                                testTag = "multi_select_lock_btn"
+                            ) {
+                                val list = selectedVideosNow
+                                selectedUris = emptySet()
+                                if (list.isNotEmpty()) onMoveSelectedToVault(list)
+                            }
                         }
                         MultiSelectActionChip(
                             label = "MP3",
@@ -541,34 +551,16 @@ fun LocalVideosScreen(
                     }
 
                     IconButton(
-                        onClick = onOpenTrashBin,
-                        modifier = Modifier.testTag("local_trash_button")
-                    ) {
-                        BadgedBox(
-                            badge = {
-                                if (trashedCount > 0) {
-                                    Badge(containerColor = AlertCrimson, contentColor = Color.White) {
-                                        Text(if (trashedCount > 99) "99+" else trashedCount.toString(), fontSize = 9.sp)
-                                    }
-                                }
-                            }
-                        ) {
-                            Icon(
-                                imageVector = Icons.Outlined.DeleteOutline,
-                                contentDescription = strings.trashBinTitle,
-                                tint = if (trashedCount > 0) AlertCrimson else MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-
-                    IconButton(
                         onClick = onOpenGlobalSearch,
-                        modifier = Modifier.testTag("global_search_button")
+                        modifier = Modifier
+                            .size(48.dp)
+                            .testTag("global_search_button")
                     ) {
                         Icon(
                             imageVector = Icons.Outlined.Search,
                             contentDescription = strings.globalSearchTitle,
-                            tint = CyberCyan
+                            tint = CyberCyan,
+                            modifier = Modifier.size(28.dp)
                         )
                     }
                 }
@@ -1202,6 +1194,33 @@ fun LocalVideosScreen(
                     body = strings.noHistoryBody
                 )
             } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "${historyVideos.size} recent video(s) • Hold to select",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    TextButton(
+                        onClick = { showClearRecentConfirm = true },
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.testTag("recent_clear_all_btn")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.DeleteOutline,
+                            contentDescription = null,
+                            tint = AlertCrimson,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Clear All", color = AlertCrimson, fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp)
+                    }
+                }
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(bottom = 24.dp),
@@ -1290,56 +1309,87 @@ fun LocalVideosScreen(
         )
     }
 
-    // Batch Multi-Video Delete Dialog (Move to Trash OR Delete Permanently)
+    // Batch Multi-Video Delete Dialog (Recent removes history only; Library allows Move to Trash or Permanent Delete)
     if (showBatchDeleteConfirm && selectedUris.isNotEmpty()) {
         val selectedVideos = remember(selectedUris, allLocalVideos, historyVideos) {
             val lookup = (allLocalVideos + historyVideos).associateBy { it.uri }
             selectedUris.mapNotNull { lookup[it] }
         }
-        AlertDialog(
-            onDismissRequest = { showBatchDeleteConfirm = false },
-            title = { Text("Delete ${selectedVideos.size} Videos?", fontWeight = FontWeight.Bold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (activeTab == 3) {
+            AlertDialog(
+                onDismissRequest = { showBatchDeleteConfirm = false },
+                title = { Text("Remove ${selectedVideos.size} from Recent?", fontWeight = FontWeight.Bold) },
+                text = {
                     Text(
-                        text = "Move to Trash File keeps your videos recoverable for 30 days. Or delete permanently to free storage immediately.",
+                        text = "This removes the selected entries from your Recent watch history only. Your video files stay safely on your device.",
                         style = MaterialTheme.typography.bodyMedium
                     )
+                },
+                confirmButton = {
                     Button(
                         onClick = {
                             showBatchDeleteConfirm = false
                             selectedUris = emptySet()
-                            onMoveMultipleVideosToTrash(selectedVideos)
+                            onRemoveMultipleFromRecent(selectedVideos)
                         },
-                        colors = ButtonDefaults.buttonColors(containerColor = NeonViolet, contentColor = Color.White),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("confirm_batch_trash_btn")
+                        colors = ButtonDefaults.buttonColors(containerColor = AlertCrimson, contentColor = Color.White),
+                        modifier = Modifier.testTag("confirm_batch_recent_remove_btn")
                     ) {
-                        Text("${strings.moveToTrashLabel} (${selectedVideos.size})", fontWeight = FontWeight.Bold)
+                        Text("Remove (${selectedVideos.size})", fontWeight = FontWeight.Bold)
                     }
-                    OutlinedButton(
-                        onClick = {
-                            showBatchDeleteConfirm = false
-                            selectedUris = emptySet()
-                            onDeleteMultipleVideos(selectedVideos)
-                        },
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = AlertCrimson),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("confirm_batch_delete_btn")
-                    ) {
-                        Text("${strings.deletePermanentlyButton} (${selectedVideos.size})", fontWeight = FontWeight.Bold)
+                },
+                dismissButton = {
+                    TextButton(onClick = { showBatchDeleteConfirm = false }) {
+                        Text(strings.cancel)
                     }
                 }
-            },
-            confirmButton = {},
-            dismissButton = {
-                TextButton(onClick = { showBatchDeleteConfirm = false }) {
-                    Text(strings.cancel)
+            )
+        } else {
+            AlertDialog(
+                onDismissRequest = { showBatchDeleteConfirm = false },
+                title = { Text("Delete ${selectedVideos.size} Videos?", fontWeight = FontWeight.Bold) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = "Move to Trash File keeps your videos recoverable for 30 days. Or delete permanently to free storage immediately.",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Button(
+                            onClick = {
+                                showBatchDeleteConfirm = false
+                                selectedUris = emptySet()
+                                onMoveMultipleVideosToTrash(selectedVideos)
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = NeonViolet, contentColor = Color.White),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("confirm_batch_trash_btn")
+                        ) {
+                            Text("${strings.moveToTrashLabel} (${selectedVideos.size})", fontWeight = FontWeight.Bold)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                showBatchDeleteConfirm = false
+                                selectedUris = emptySet()
+                                onDeleteMultipleVideos(selectedVideos)
+                            },
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = AlertCrimson),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("confirm_batch_delete_btn")
+                        ) {
+                            Text("${strings.deletePermanentlyButton} (${selectedVideos.size})", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                },
+                confirmButton = {},
+                dismissButton = {
+                    TextButton(onClick = { showBatchDeleteConfirm = false }) {
+                        Text(strings.cancel)
+                    }
                 }
-            }
-        )
+            )
+        }
     }
 
     // Batch Add to Video Playlist Dialog
@@ -1416,58 +1466,127 @@ fun LocalVideosScreen(
         )
     }
 
-    // Single Video Delete Dialog (Move to Trash OR Delete Permanently)
+    // Single Video Delete Dialog (Recent removes history only; Library moves to Trash or deletes permanently)
     val videoToDelete = pendingDeleteVideo
     if (videoToDelete != null) {
-        AlertDialog(
-            onDismissRequest = { pendingDeleteVideo = null },
-            title = { Text(strings.deleteVideoTitle, fontWeight = FontWeight.Bold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = videoToDelete.title,
-                        style = MaterialTheme.typography.titleSmall,
-                        color = CyberCyan
-                    )
-                    Text(
-                        text = "Move to Trash File (recoverable for 30 days) or permanently remove from device storage.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    if (!videoToDelete.isOnline) {
-                        Button(
-                            onClick = {
-                                pendingDeleteVideo = null
-                                onMoveVideoToTrash(videoToDelete)
-                            },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = NeonViolet,
-                                contentColor = Color.White
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("confirm_move_to_trash_btn")
-                        ) {
-                            Text(strings.moveToTrashLabel, fontWeight = FontWeight.Bold)
-                        }
+        if (activeTab == 3) {
+            AlertDialog(
+                onDismissRequest = { pendingDeleteVideo = null },
+                title = { Text("Remove from Recent?", fontWeight = FontWeight.Bold) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = videoToDelete.title,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = CyberCyan
+                        )
+                        Text(
+                            text = "This removes the video from your Recent history list only. The file stays safely on your device.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
-                    OutlinedButton(
+                },
+                confirmButton = {
+                    Button(
                         onClick = {
                             pendingDeleteVideo = null
-                            onDeleteOriginalVideo(videoToDelete)
+                            onRemoveFromRecent(videoToDelete)
                         },
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = AlertCrimson),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("confirm_permanent_delete_btn")
+                        colors = ButtonDefaults.buttonColors(containerColor = AlertCrimson, contentColor = Color.White),
+                        modifier = Modifier.testTag("confirm_recent_remove_btn")
                     ) {
-                        Text(strings.deletePermanentlyButton, fontWeight = FontWeight.Bold)
+                        Text("Remove", fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { pendingDeleteVideo = null }) {
+                        Text(strings.cancel)
                     }
                 }
+            )
+        } else {
+            AlertDialog(
+                onDismissRequest = { pendingDeleteVideo = null },
+                title = { Text(strings.deleteVideoTitle, fontWeight = FontWeight.Bold) },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = videoToDelete.title,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = CyberCyan
+                        )
+                        Text(
+                            text = "Move to Trash File (recoverable for 30 days) or permanently remove from device storage.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (!videoToDelete.isOnline) {
+                            Button(
+                                onClick = {
+                                    pendingDeleteVideo = null
+                                    onMoveVideoToTrash(videoToDelete)
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = NeonViolet,
+                                    contentColor = Color.White
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("confirm_move_to_trash_btn")
+                            ) {
+                                Text(strings.moveToTrashLabel, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                pendingDeleteVideo = null
+                                onDeleteOriginalVideo(videoToDelete)
+                            },
+                            colors = ButtonDefaults.outlinedButtonColors(contentColor = AlertCrimson),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("confirm_permanent_delete_btn")
+                        ) {
+                            Text(strings.deletePermanentlyButton, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                },
+                confirmButton = {},
+                dismissButton = {
+                    TextButton(onClick = { pendingDeleteVideo = null }) {
+                        Text(strings.cancel)
+                    }
+                }
+            )
+        }
+    }
+
+    if (showClearRecentConfirm) {
+        AlertDialog(
+            onDismissRequest = { showClearRecentConfirm = false },
+            title = { Text("Clear Recent Watch History?", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = "This will clear all items from your Recent tab only. Your local videos will remain safe on your phone.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
             },
-            confirmButton = {},
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showClearRecentConfirm = false
+                        selectedUris = emptySet()
+                        onClearAllRecent()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AlertCrimson, contentColor = Color.White),
+                    modifier = Modifier.testTag("confirm_clear_all_recent_btn")
+                ) {
+                    Text("Clear All", fontWeight = FontWeight.Bold)
+                }
+            },
             dismissButton = {
-                TextButton(onClick = { pendingDeleteVideo = null }) {
+                TextButton(onClick = { showClearRecentConfirm = false }) {
                     Text(strings.cancel)
                 }
             }

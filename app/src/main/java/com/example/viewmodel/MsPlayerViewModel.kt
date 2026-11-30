@@ -64,6 +64,7 @@ import com.example.player.CinemaEqPreset
 import com.example.player.MediaTrackOption
 import com.example.player.PlaybackState
 import com.example.player.PlayerManager
+import com.example.player.StreamingQualityCap
 import com.example.admin.AdminAuthResult
 import com.example.admin.AdminFileShareManager
 import com.example.admin.AdminPasswordLength
@@ -146,7 +147,11 @@ class MsPlayerViewModel(application: Application) : AndroidViewModel(application
         context = application,
         onDownloadCompleted = { entity ->
             mediaRepo.saveDownloadedVideo(entity)
-            mediaRepo.syncDeviceMemoryVideos()
+            if (entity.mimeType.startsWith("audio/", ignoreCase = true)) {
+                refreshDeviceAudio(silent = true)
+            } else {
+                mediaRepo.syncDeviceMemoryVideos()
+            }
             _toastMessages.tryEmit("Download completed: ${entity.title}")
         }
     )
@@ -413,8 +418,19 @@ class MsPlayerViewModel(application: Application) : AndroidViewModel(application
     }.flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
+    val currentVideoIsFavorite: StateFlow<Boolean> = combine(
+        playbackState.map { it.currentUri }.distinctUntilChanged(),
+        favorites
+    ) { uri, favList ->
+        uri != null && favList.any { it.uri == uri }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
     init {
         SleepGuardManager.initialize(application)
+        PlayerManager.setStreamingQualityCap(
+            StreamingQualityCap.fromName(prefsRepo.getSavedStreamingQualityCapNameSync())
+        )
+        PlayerManager.setPlaybackCompletionHandler { handleQueuePlaybackCompleted() }
         refreshDeviceVideos(silent = true)
         observeActiveTrackLyrics()
     }
@@ -786,6 +802,18 @@ class MsPlayerViewModel(application: Application) : AndroidViewModel(application
                 startMuted = startMuted,
                 startAudioOnly = startAudioOnly
             )
+            prefsRepo.saveActivePlaybackSessionSync(
+                uri = video.uri,
+                title = video.title,
+                folderName = video.folderName,
+                sizeBytes = video.sizeBytes,
+                mimeType = video.mimeType,
+                isOnline = video.isOnline,
+                customReferer = customReferer,
+                positionMs = resumeMs,
+                isAudioOnly = startAudioOnly || video.mimeType.startsWith("audio/", ignoreCase = true),
+                isVault = VaultItem.isVaultUri(video.uri)
+            )
 
             // Fast background extraction of ALL embedded subtitle tracks (00:00 -> very end)
             // so CloudStream-style sync displays the complete script and Apply shifts embedded subtitles accurately!
@@ -898,6 +926,19 @@ class MsPlayerViewModel(application: Application) : AndroidViewModel(application
         val uri = st.currentUri ?: return
         // STRICT SECURITY RULE: Never save private Vault video progress or history into Room/Recent!
         if (st.isVaultVideo || VaultItem.isVaultUri(uri)) return
+        val currentPos = PlayerManager.getCurrentPositionMs()
+        prefsRepo.saveActivePlaybackSessionSync(
+            uri = uri,
+            title = st.title,
+            folderName = st.folderName,
+            sizeBytes = st.sizeBytes,
+            mimeType = st.mimeType,
+            isOnline = st.isOnline,
+            customReferer = st.customReferer,
+            positionMs = currentPos,
+            isAudioOnly = st.isAudioOnlyMode,
+            isVault = false
+        )
         val prefs = preferences.value
         if (prefs.privateModeNoHistory) return
         viewModelScope.launch {
@@ -908,7 +949,7 @@ class MsPlayerViewModel(application: Application) : AndroidViewModel(application
                 sizeBytes = st.sizeBytes,
                 mimeType = st.mimeType,
                 isOnline = st.isOnline,
-                positionMs = PlayerManager.getCurrentPositionMs(),
+                positionMs = currentPos,
                 durationMs = st.durationMs,
                 recordHistory = true
             )
@@ -1076,16 +1117,224 @@ class MsPlayerViewModel(application: Application) : AndroidViewModel(application
     fun stopVideoPlayback() {
         aiSubtitleJob?.cancel()
         _aiSubtitleState.update { it.copy(enabled = false, status = AiSubtitleStatus.Idle, cues = emptyList()) }
+        prefsRepo.clearActivePlaybackSessionSync()
         PlayerManager.stopVideoPlayback(getApplication())
     }
-    fun playNextVideo() {
-        if (PlayerManager.playNextVideo(getApplication())) {
-            triggerEmbeddedSubtitleExtractionForCurrentVideo()
+
+    private fun openQueueItemByIndex(index: Int) {
+        val queue = PlayerManager.getVideoQueue()
+        if (index !in queue.indices) return
+        val item = queue[index]
+        persistCurrentPlaybackProgress()
+        viewModelScope.launch {
+            val latestRecord = mediaRepo.getVideo(item.uri)
+            val duration = latestRecord?.durationMs ?: item.durationMs
+            val savedPos = latestRecord?.lastPositionMs ?: 0L
+            val resumeMs = if (duration > 0L && savedPos > (duration * 0.96).toLong()) {
+                0L
+            } else {
+                savedPos.coerceAtLeast(0L)
+            }
+            val savedSync = mediaRepo.getLatestSubtitleSyncForVideo(item.uri)
+            val restoredSub = savedSync?.subtitleUri?.let { subUriStr ->
+                runCatching {
+                    UniversalSubtitleParser.loadFromUri(getApplication(), Uri.parse(subUriStr))
+                }.getOrNull()
+            }
+            if (PlayerManager.playQueueIndex(
+                    context = getApplication(),
+                    index = index,
+                    startPositionMs = resumeMs,
+                    savedOffsetMs = savedSync?.offsetMs ?: 0L,
+                    restoredExternalSub = restoredSub
+                )
+            ) {
+                prefsRepo.saveActivePlaybackSessionSync(
+                    uri = item.uri,
+                    title = item.title,
+                    folderName = item.folderName,
+                    sizeBytes = item.sizeBytes,
+                    mimeType = item.mimeType,
+                    isOnline = item.isOnline,
+                    customReferer = null,
+                    positionMs = resumeMs,
+                    isAudioOnly = PlayerManager.state.value.isAudioOnlyMode,
+                    isVault = VaultItem.isVaultUri(item.uri)
+                )
+                triggerEmbeddedSubtitleExtractionForCurrentVideo()
+            }
         }
     }
 
+    fun playNextVideo() {
+        val pb = PlayerManager.state.value
+        val queue = PlayerManager.getVideoQueue()
+        if (queue.isEmpty() || pb.queueIndex < 0) return
+        val nextIdx = when {
+            pb.shuffleEnabled && queue.size > 1 -> {
+                val candidates = queue.indices.filter { it != pb.queueIndex }
+                candidates.random()
+            }
+            pb.queueIndex < queue.lastIndex -> pb.queueIndex + 1
+            pb.repeatMode == 2 -> 0
+            else -> return
+        }
+        openQueueItemByIndex(nextIdx)
+    }
+
     fun playPreviousVideo() {
-        if (PlayerManager.playPreviousVideo(getApplication())) {
+        val pb = PlayerManager.state.value
+        val queue = PlayerManager.getVideoQueue()
+        if (PlayerManager.getCurrentPositionMs() > 4_000L && (queue.isEmpty() || pb.queueIndex <= 0)) {
+            PlayerManager.seekTo(0L)
+            return
+        }
+        if (queue.isEmpty() || pb.queueIndex < 0) return
+        val prevIdx = when {
+            pb.queueIndex > 0 -> pb.queueIndex - 1
+            pb.repeatMode == 2 -> queue.lastIndex
+            else -> return
+        }
+        openQueueItemByIndex(prevIdx)
+    }
+
+    fun playQueueItemAt(index: Int) {
+        openQueueItemByIndex(index)
+    }
+
+    private fun handleQueuePlaybackCompleted() {
+        val pb = PlayerManager.state.value
+        val queue = PlayerManager.getVideoQueue()
+        if (queue.isEmpty() || pb.queueIndex < 0) return
+        val nextIdx = when {
+            pb.shuffleEnabled && queue.size > 1 -> queue.indices.filter { it != pb.queueIndex }.random()
+            pb.queueIndex < queue.lastIndex -> pb.queueIndex + 1
+            pb.repeatMode == 2 -> 0
+            else -> return
+        }
+        openQueueItemByIndex(nextIdx)
+    }
+
+    fun setRepeatMode(mode: Int) = PlayerManager.setRepeatMode(mode)
+    fun toggleShuffleMode() = PlayerManager.toggleShuffleMode()
+
+    fun quickSetSleepGuardTimer(minutes: Int) {
+        if (minutes <= 0) {
+            stopSleepGuard()
+        } else {
+            SleepGuardManager.updateSettings(
+                context = getApplication(),
+                intervalMinutes = minutes
+            )
+            startSleepGuard()
+        }
+    }
+
+    fun setStreamingQualityCap(cap: StreamingQualityCap) {
+        PlayerManager.setStreamingQualityCap(cap)
+        viewModelScope.launch {
+            prefsRepo.setStreamingQualityCapName(cap.name)
+        }
+        _toastMessages.tryEmit("Stream quality set to ${cap.shortLabel}")
+    }
+
+    fun toggleCurrentVideoFavorite() {
+        val pb = PlayerManager.state.value
+        val uri = pb.currentUri ?: return
+        if (pb.isVaultVideo || VaultItem.isVaultUri(uri)) {
+            _toastMessages.tryEmit("Vault videos cannot be added to public Favorites")
+            return
+        }
+        viewModelScope.launch {
+            val existing = mediaRepo.getVideo(uri)
+            val target = existing ?: VideoRecordEntity(
+                uri = uri,
+                title = pb.title,
+                folderName = pb.folderName,
+                sizeBytes = pb.sizeBytes,
+                durationMs = pb.durationMs,
+                mimeType = pb.mimeType,
+                isOnline = pb.isOnline,
+                isFavorite = false
+            )
+            mediaRepo.toggleFavorite(target)
+            _toastMessages.tryEmit(if (target.isFavorite) "Removed from Favorites" else "Added to Favorites")
+        }
+    }
+
+    fun shareCurrentVideo() {
+        val pb = PlayerManager.state.value
+        val uri = pb.currentUri ?: return
+        if (pb.isVaultVideo || VaultItem.isVaultUri(uri)) {
+            _toastMessages.tryEmit("Private Vault videos cannot be shared directly")
+            return
+        }
+        if (pb.isOnline) {
+            val ctx = getApplication<Application>()
+            runCatching {
+                val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_SUBJECT, pb.title)
+                    putExtra(Intent.EXTRA_TEXT, "${pb.title}\n$uri")
+                }
+                val chooser = Intent.createChooser(sendIntent, "Share \"${pb.title}\"").apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                ctx.startActivity(chooser)
+            }.onFailure {
+                _toastMessages.tryEmit("Could not share link")
+            }
+        } else {
+            shareVideo(
+                VideoRecordEntity(
+                    uri = uri,
+                    title = pb.title,
+                    folderName = pb.folderName,
+                    sizeBytes = pb.sizeBytes,
+                    durationMs = pb.durationMs,
+                    mimeType = pb.mimeType
+                )
+            )
+        }
+    }
+
+    fun saveLastSafeRoute(route: String) {
+        prefsRepo.saveLastSafeRouteSync(route)
+    }
+
+    fun getRestoredSessionSnapshot(): UserPreferencesRepository.RestoredSessionSnapshot? =
+        prefsRepo.getRestoredSessionSnapshotSync()
+
+    fun restoreSessionPlayback(snapshot: UserPreferencesRepository.RestoredSessionSnapshot) {
+        val uri = snapshot.playbackUri ?: return
+        if (VaultItem.isVaultUri(uri)) return
+        viewModelScope.launch {
+            val latest = mediaRepo.getVideo(uri)
+            val savedPos = maxOf(snapshot.playbackPositionMs, latest?.lastPositionMs ?: 0L)
+            val duration = latest?.durationMs ?: 0L
+            val resumeMs = if (duration > 0L && savedPos > (duration * 0.96).toLong()) 0L else savedPos
+            val savedSync = mediaRepo.getLatestSubtitleSyncForVideo(uri)
+            val restoredSub = savedSync?.subtitleUri?.let { subUriStr ->
+                runCatching {
+                    UniversalSubtitleParser.loadFromUri(getApplication(), Uri.parse(subUriStr))
+                }.getOrNull()
+            }
+            PlayerManager.prepareAndPlay(
+                context = getApplication(),
+                uriString = uri,
+                title = latest?.title ?: snapshot.playbackTitle,
+                folderName = latest?.folderName ?: snapshot.playbackFolder,
+                sizeBytes = latest?.sizeBytes ?: snapshot.playbackSizeBytes,
+                mimeType = latest?.mimeType ?: snapshot.playbackMimeType,
+                isOnline = snapshot.playbackIsOnline,
+                customReferer = snapshot.playbackReferer,
+                startPositionMs = resumeMs,
+                defaultSpeed = preferences.value.defaultPlaybackSpeed,
+                savedOffsetMs = savedSync?.offsetMs ?: 0L,
+                restoredExternalSub = restoredSub,
+                startAudioOnly = snapshot.playbackAudioOnly,
+                autoPlay = false
+            )
             triggerEmbeddedSubtitleExtractionForCurrentVideo()
         }
     }
@@ -1134,27 +1383,26 @@ class MsPlayerViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    // --- Live AI Subtitles (10 Most Widely Spoken Languages: AI Sub active, AI Translate Coming Soon) ---
+    // --- Live AI Subtitles (59+ World Languages: AI Sub + Live Voice AI) ---
 
     fun setAiSubtitleMode(mode: AiSubtitleMode) {
-        if (mode == AiSubtitleMode.AI_TRANSLATE) {
-            _toastMessages.tryEmit("AI Voice Translate — Coming Soon! Use AI Sub to translate video subtitles live.")
-            _aiSubtitleState.update { it.copy(mode = AiSubtitleMode.AI_SUB) }
-            return
-        }
         aiProcessedChunks.clear()
-        val wasEnabled = _aiSubtitleState.value.enabled
+        val pb = PlayerManager.state.value
         val lang = _aiSubtitleState.value.language
+        PlayerManager.setAiSubtitlesOverlayActive(true)
+        com.example.player.LiveAudioCaptureBuffer.setSession(
+            uri = pb.currentUri,
+            enabled = (mode == AiSubtitleMode.AI_TRANSLATE && !pb.isVaultVideo)
+        )
         _aiSubtitleState.update {
             it.copy(
-                mode = AiSubtitleMode.AI_SUB,
-                cues = if (wasEnabled) emptyList() else it.cues,
-                status = if (wasEnabled) AiSubtitleStatus.Generating("${mode.label} • ${lang.nativeName}...") else AiSubtitleStatus.Idle
+                enabled = true,
+                mode = mode,
+                cues = emptyList(),
+                status = AiSubtitleStatus.Generating("${mode.label} • ${lang.nativeName}...")
             )
         }
-        if (wasEnabled) {
-            startLiveAiSubtitleLoop()
-        }
+        startLiveAiSubtitleLoop()
     }
 
     fun setAiSubtitleLanguage(language: AiSubtitleLanguage) {
@@ -1162,17 +1410,28 @@ class MsPlayerViewModel(application: Application) : AndroidViewModel(application
             prefsRepo.setAiSubtitleLanguageCode(language.code)
         }
         aiProcessedChunks.clear()
-        val wasEnabled = _aiSubtitleState.value.enabled
+        val pb = PlayerManager.state.value
+        val currentState = _aiSubtitleState.value
+        val hasSubtitleTracks = pb.syncableCues.isNotEmpty() || pb.embeddedSubtitleTracks.isNotEmpty()
+        val effectiveMode = when {
+            !currentState.enabled && !hasSubtitleTracks && !pb.isVaultVideo -> AiSubtitleMode.AI_TRANSLATE
+            else -> currentState.mode
+        }
+        PlayerManager.setAiSubtitlesOverlayActive(true)
+        com.example.player.LiveAudioCaptureBuffer.setSession(
+            uri = pb.currentUri,
+            enabled = (effectiveMode == AiSubtitleMode.AI_TRANSLATE && !pb.isVaultVideo)
+        )
         _aiSubtitleState.update {
             it.copy(
+                enabled = true,
+                mode = effectiveMode,
                 language = language,
                 cues = emptyList(),
-                status = if (wasEnabled) AiSubtitleStatus.Generating("Switching to ${language.nativeName}...") else AiSubtitleStatus.Idle
+                status = AiSubtitleStatus.Generating("${effectiveMode.label} • ${language.nativeName}...")
             )
         }
-        if (wasEnabled) {
-            startLiveAiSubtitleLoop()
-        }
+        startLiveAiSubtitleLoop()
     }
 
     fun toggleAiSubtitles(enabled: Boolean) {
@@ -1181,6 +1440,7 @@ class MsPlayerViewModel(application: Application) : AndroidViewModel(application
             aiSubtitleJob?.cancel()
             aiSubtitleJob = null
             aiProcessedChunks.clear()
+            com.example.player.LiveAudioCaptureBuffer.setSession(uri = null, enabled = false)
             _aiSubtitleState.update {
                 it.copy(
                     enabled = false,
@@ -1191,12 +1451,23 @@ class MsPlayerViewModel(application: Application) : AndroidViewModel(application
             return
         }
         aiProcessedChunks.clear()
+        val pb = PlayerManager.state.value
+        val hasSubtitleTracks = pb.syncableCues.isNotEmpty() || pb.embeddedSubtitleTracks.isNotEmpty()
+        val effectiveMode = if (!hasSubtitleTracks && !pb.isVaultVideo) {
+            AiSubtitleMode.AI_TRANSLATE
+        } else {
+            _aiSubtitleState.value.mode
+        }
         PlayerManager.setAiSubtitlesOverlayActive(true)
+        com.example.player.LiveAudioCaptureBuffer.setSession(
+            uri = pb.currentUri,
+            enabled = (effectiveMode == AiSubtitleMode.AI_TRANSLATE && !pb.isVaultVideo)
+        )
         _aiSubtitleState.value = AiSubtitleState(
             enabled = true,
             language = savedLang,
-            mode = AiSubtitleMode.AI_SUB,
-            status = AiSubtitleStatus.Generating("AI Sub • Preparing ${savedLang.nativeName}..."),
+            mode = effectiveMode,
+            status = AiSubtitleStatus.Generating("${effectiveMode.label} • Preparing ${savedLang.nativeName}..."),
             cues = emptyList()
         )
         startLiveAiSubtitleLoop()
@@ -1357,6 +1628,17 @@ class MsPlayerViewModel(application: Application) : AndroidViewModel(application
                                         }
                                     )
                                 }
+                            } else if (!pb.isVaultVideo) {
+                                // No subtitle track found — seamlessly switch to Voice AI so speech becomes subtitles automatically
+                                aiProcessedChunks.clear()
+                                com.example.player.LiveAudioCaptureBuffer.setSession(videoUri, enabled = true)
+                                _aiSubtitleState.update {
+                                    it.copy(
+                                        mode = AiSubtitleMode.AI_TRANSLATE,
+                                        status = AiSubtitleStatus.Generating("Voice AI • Listening to audio (${targetLang.nativeName})...")
+                                    )
+                                }
+                                continue
                             } else {
                                 _aiSubtitleState.update {
                                     it.copy(
@@ -1450,15 +1732,17 @@ class MsPlayerViewModel(application: Application) : AndroidViewModel(application
                             }
                         }
                     } else if (!pb.isVaultVideo) {
-                        // MODE 2: AI Translate — Listens directly to video voice & translates live (local + direct online streams)
+                        // MODE 2: Voice AI — Listens directly to video voice & translates live (local + direct + HLS/DASH streams)
+                        com.example.player.LiveAudioCaptureBuffer.setSession(videoUri, enabled = true)
                         val chunkDuration = AiSubtitleEngine.AUDIO_CHUNK_DURATION_MS
-                        val chunkIdx = (pb.positionMs / chunkDuration).coerceAtLeast(0L)
+                        val currentPosMs = PlayerManager.getCurrentPositionMs().coerceAtLeast(pb.positionMs)
+                        val chunkIdx = (currentPosMs / chunkDuration).coerceAtLeast(0L)
                         val chunkKey = "au:$videoUri:${targetLang.code}:$chunkIdx"
                         val httpHeaders = if (pb.isOnline) PlayerManager.currentHttpHeaders() else emptyMap()
                         if (aiProcessedChunks.add(chunkKey)) {
                             val startMs = chunkIdx * chunkDuration
                             _aiSubtitleState.update {
-                                it.copy(status = AiSubtitleStatus.Generating("AI Translate • Listening to voice (${targetLang.nativeName})..."))
+                                it.copy(status = AiSubtitleStatus.Generating("Voice AI • Listening to voice (${targetLang.nativeName})..."))
                             }
                             val result = AiSubtitleEngine.transcribeVideoAudioChunk(
                                 context = getApplication(),
@@ -1470,40 +1754,47 @@ class MsPlayerViewModel(application: Application) : AndroidViewModel(application
                                 httpHeaders = httpHeaders
                             )
                             result.onSuccess { generated ->
-                                mergeAiSubtitleCues(generated, "AI Translate • ${targetLang.nativeName}")
+                                mergeAiSubtitleCues(generated, "Voice AI • ${targetLang.nativeName}")
                             }.onFailure { err ->
                                 aiProcessedChunks.remove(chunkKey)
-                                Log.e("MsPlayerViewModel", "AI Translate voice failed", err)
-                                val isAppCheckBlocked = err is com.example.ai.AppCheckBlockedException ||
-                                    err.message.orEmpty().contains("App Check", ignoreCase = true)
-                                val latestPb = PlayerManager.state.value
-                                val canFallbackToEmbeddedSub = latestPb.syncableCues.isNotEmpty() ||
-                                    latestPb.embeddedSubtitleTracks.isNotEmpty()
-                                if (isAppCheckBlocked && canFallbackToEmbeddedSub) {
-                                    // Video has embedded/loaded subtitles: switch automatically to On-Device AI Sub!
-                                    aiProcessedChunks.clear()
+                                if (err is com.example.ai.AudioCapturePendingException) {
                                     _aiSubtitleState.update {
-                                        it.copy(
-                                            mode = AiSubtitleMode.AI_SUB,
-                                            status = AiSubtitleStatus.Generating(
-                                                "AI Sub • Switching to On-Device AI (${targetLang.nativeName})..."
-                                            )
-                                        )
+                                        it.copy(status = AiSubtitleStatus.Generating("Voice AI • Listening to audio (${targetLang.nativeName})..."))
                                     }
-                                    _toastMessages.tryEmit("Switched to AI Sub (On-Device AI) for live ${targetLang.nativeName} subtitles")
+                                    delay(1_500L)
                                 } else {
-                                    _aiSubtitleState.update {
-                                        it.copy(
-                                            status = AiSubtitleStatus.Error(
-                                                if (isAppCheckBlocked) {
-                                                    "Cloud Voice AI needs an official Release APK (Settings → Generate APK). Load a subtitle file to use On-Device AI Sub."
-                                                } else {
-                                                    err.localizedMessage ?: "AI Translate failed"
-                                                }
+                                    Log.e("MsPlayerViewModel", "Voice AI failed", err)
+                                    val isAppCheckBlocked = err is com.example.ai.AppCheckBlockedException ||
+                                        err.message.orEmpty().contains("App Check", ignoreCase = true)
+                                    val latestPb = PlayerManager.state.value
+                                    val canFallbackToEmbeddedSub = latestPb.syncableCues.isNotEmpty() ||
+                                        latestPb.embeddedSubtitleTracks.isNotEmpty()
+                                    if (isAppCheckBlocked && canFallbackToEmbeddedSub) {
+                                        aiProcessedChunks.clear()
+                                        com.example.player.LiveAudioCaptureBuffer.setSession(videoUri, enabled = false)
+                                        _aiSubtitleState.update {
+                                            it.copy(
+                                                mode = AiSubtitleMode.AI_SUB,
+                                                status = AiSubtitleStatus.Generating(
+                                                    "AI Sub • Switching to On-Device AI (${targetLang.nativeName})..."
+                                                )
                                             )
-                                        )
+                                        }
+                                        _toastMessages.tryEmit("Switched to AI Sub (On-Device AI) for live ${targetLang.nativeName} subtitles")
+                                    } else {
+                                        _aiSubtitleState.update {
+                                            it.copy(
+                                                status = AiSubtitleStatus.Error(
+                                                    if (isAppCheckBlocked) {
+                                                        "Voice AI verification failed. Ensure internet & Release/signed APK, or load a subtitle file for offline AI Sub."
+                                                    } else {
+                                                        err.localizedMessage ?: "Voice AI failed"
+                                                    }
+                                                )
+                                            )
+                                        }
+                                        delay(if (isAppCheckBlocked) 7_000L else 4_000L)
                                     }
-                                    delay(if (isAppCheckBlocked) 8_000L else 4_500L)
                                 }
                             }
                         } else {
@@ -1512,7 +1803,7 @@ class MsPlayerViewModel(application: Application) : AndroidViewModel(application
                             val nextStartMs = nextIdx * chunkDuration
                             val withinDuration = pb.durationMs <= 0L || nextStartMs < pb.durationMs
                             val nextKey = "au:$videoUri:${targetLang.code}:$nextIdx"
-                            if (withinDuration && pb.positionMs >= (nextStartMs - 8_000L) && aiProcessedChunks.add(nextKey)) {
+                            if (withinDuration && currentPosMs >= (nextStartMs - 8_000L) && aiProcessedChunks.add(nextKey)) {
                                 val result = AiSubtitleEngine.transcribeVideoAudioChunk(
                                     context = getApplication(),
                                     videoUriString = videoUri,
@@ -1523,10 +1814,12 @@ class MsPlayerViewModel(application: Application) : AndroidViewModel(application
                                     httpHeaders = httpHeaders
                                 )
                                 result.onSuccess { generated ->
-                                    mergeAiSubtitleCues(generated, "AI Translate • ${targetLang.nativeName}")
+                                    mergeAiSubtitleCues(generated, "Voice AI • ${targetLang.nativeName}")
                                 }.onFailure { err ->
                                     aiProcessedChunks.remove(nextKey)
-                                    Log.e("MsPlayerViewModel", "AI Translate prefetch failed", err)
+                                    if (err !is com.example.ai.AudioCapturePendingException) {
+                                        Log.e("MsPlayerViewModel", "Voice AI prefetch failed", err)
+                                    }
                                 }
                             }
                         }
@@ -1621,6 +1914,21 @@ class MsPlayerViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             mediaRepo.clearAllHistory()
             _toastMessages.tryEmit("Watch history cleared")
+        }
+    }
+
+    fun removeFromRecentHistory(video: VideoRecordEntity) {
+        viewModelScope.launch {
+            mediaRepo.clearHistoryForUri(video.uri)
+            _toastMessages.tryEmit("Removed from Recent")
+        }
+    }
+
+    fun removeMultipleFromRecentHistory(videos: List<VideoRecordEntity>) {
+        if (videos.isEmpty()) return
+        viewModelScope.launch {
+            mediaRepo.clearHistoryForUris(videos.map { it.uri })
+            _toastMessages.tryEmit("Removed ${videos.size} item(s) from Recent")
         }
     }
 
@@ -2510,6 +2818,14 @@ class MsPlayerViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             mediaRepo.deleteVideoRecord(uri)
             _toastMessages.tryEmit("Removed link from online history")
+        }
+    }
+
+    fun removeMultipleOnlineLinks(uris: List<String>) {
+        if (uris.isEmpty()) return
+        viewModelScope.launch {
+            uris.forEach { mediaRepo.deleteVideoRecord(it) }
+            _toastMessages.tryEmit("Removed ${uris.size} link(s) from online history")
         }
     }
 

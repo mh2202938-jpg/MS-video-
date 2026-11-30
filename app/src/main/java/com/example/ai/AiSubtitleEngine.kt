@@ -29,6 +29,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
 class AppCheckBlockedException(message: String, cause: Throwable? = null) : IllegalStateException(message, cause)
+class AudioCapturePendingException(message: String = "Listening to video audio...") : IllegalStateException(message)
 
 /**
  * All 59 world languages natively supported by MS Player Live AI Subtitles (On-Device ML Kit + Cloud Gemini).
@@ -123,7 +124,7 @@ enum class AiSubtitleLanguage(
 
 enum class AiSubtitleMode(val label: String, val description: String) {
     AI_SUB("AI Sub", "Translates video or external subtitles into smart conversational Bangla & 59+ world languages."),
-    AI_TRANSLATE("AI Translate", "Coming Soon — Live voice-to-subtitle translation will arrive in an upcoming update")
+    AI_TRANSLATE("Voice AI", "Listens directly to the video speech/voice and generates live subtitles in your selected language.")
 }
 
 sealed interface AiSubtitleStatus {
@@ -346,9 +347,26 @@ object AiSubtitleEngine {
                 startMs = chunkStartMs,
                 durationMs = chunkDurationMs,
                 httpHeaders = httpHeaders
-            ) ?: return@withContext Result.failure(
-                IllegalStateException("Could not read audio track from this video segment.")
-            )
+            ) ?: run {
+                val liveCaptured = com.example.player.LiveAudioCaptureBuffer.extractCapturedWavSegment(
+                    uri = videoUriString,
+                    minDurationMs = 3_000L,
+                    maxDurationMs = 12_000L
+                ) ?: return@withContext Result.failure(
+                    AudioCapturePendingException("Voice AI • Listening to audio (${targetLanguage.nativeName})...")
+                )
+                ExtractedAudioSegment(
+                    bytes = wrapPcmAsWav(
+                        pcmData = liveCaptured.pcm16Bytes,
+                        sampleRate = liveCaptured.sampleRate,
+                        channels = 1,
+                        bitsPerSample = 16
+                    ),
+                    mimeType = "audio/wav",
+                    actualStartMs = liveCaptured.actualStartMs,
+                    actualDurationMs = liveCaptured.actualDurationMs
+                )
+            }
 
             if (extracted.bytes.size > MAX_INLINE_AUDIO_BYTES) {
                 return@withContext Result.failure(
@@ -606,7 +624,7 @@ object AiSubtitleEngine {
         val scheme = uri.scheme?.lowercase().orEmpty()
         if (scheme == "http" || scheme == "https") {
             return try {
-                extractor.setDataSource(uri.toString(), httpHeaders)
+                extractor.setDataSource(uri.toString(), if (httpHeaders.isEmpty()) null else httpHeaders)
                 true
             } catch (e: Exception) {
                 Log.w(TAG, "HTTP MediaExtractor setDataSource failed for $uri: ${e.message}")

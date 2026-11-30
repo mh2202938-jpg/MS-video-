@@ -20,7 +20,7 @@ jobs:
 
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v4
 
       - name: Verify Android Project Files
         run: |
@@ -33,9 +33,9 @@ jobs:
           echo "All core Android source and Gradle files are present."
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@v4
         with:
-          distribution: temurin
+          distribution: 'temurin'
           java-version: '21'
 
       - name: Configure Android SDK & Accept Licenses
@@ -79,9 +79,12 @@ jobs:
           if [ ! -f .env.example ]; then
             touch .env.example
           fi
+          if [ ! -f .env ]; then
+            cp .env.example .env
+          fi
 
       - name: Set up Gradle 9.3.1
-        uses: gradle/actions/setup-gradle@v6
+        uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.3.1'
 
@@ -136,7 +139,7 @@ jobs:
           fi
 
       - name: Upload Debug APK & Delta Release Package
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v4
         with:
           name: MS-Player-Debug-APK
           path: |
@@ -154,7 +157,7 @@ jobs:
         run: |
           VER_NAME=$(grep -m1 'versionName' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
           VER_CODE=$(grep -m1 'versionCode' app/build.gradle.kts | grep -oE '[0-9]+' | head -n1)
-          TAG="v${VER_NAME:-2.9.1}-b${VER_CODE:-12}-${GITHUB_RUN_NUMBER}"
+          TAG="v${VER_NAME:-3.0.0}-b${VER_CODE:-13}-${GITHUB_RUN_NUMBER}"
           NOTES="MS Player v${VER_NAME} (versionCode ${VER_CODE}) direct Android APK build. Download MS-Player-debug.apk directly (no ZIP extraction required)."
           gh release create "$TAG" dist/MS-Player-debug.apk dist/MS-Player-debug.apk.sha256 \
             --title "MS Player v${VER_NAME} (Code ${VER_CODE})" \

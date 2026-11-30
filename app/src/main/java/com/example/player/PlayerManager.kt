@@ -99,6 +99,7 @@ object PlayerManager {
 
     private var videoQueue: List<VideoQueueItem> = emptyList()
     private var currentQueueIndex: Int = -1
+    private var playbackCompletionHandler: ((Context) -> Unit)? = null
 
     private val calibrationSession = SubtitleCalibrationSession()
     private val offsetUndoStack = ArrayDeque<Long>()
@@ -168,6 +169,7 @@ object PlayerManager {
             override fun onEndReached() {
                 if (!isVlcActive) return
                 _state.update { it.copy(isPlaying = false, isBuffering = false) }
+                appContext?.let { ctx -> handlePlaybackCompleted(ctx) }
             }
         })
         vlcEngine = engine
@@ -366,11 +368,19 @@ object PlayerManager {
         // 4K UHD / DCI 4K (4096x2160) Online & Local TrackSelector:
         // Explicitly permits 4K resolution, unlimited bitrate, and exceeding strict profile/level limits
         // so both local and online 4K HLS/DASH/MP4/MKV streams play at full quality!
+        val cap = _state.value.streamingQualityCap
         val selector = DefaultTrackSelector(ctx).apply {
-            parameters = buildUponParameters()
+            val builder = buildUponParameters()
                 .setTunnelingEnabled(false)
-                .setMaxVideoSize(4096, 2160)
-                .setViewportSize(4096, 2160, false)
+                .setMaxVideoSize(
+                    if (cap == StreamingQualityCap.AUTO) 4096 else cap.maxWidth,
+                    if (cap == StreamingQualityCap.AUTO) 2160 else cap.maxHeight
+                )
+                .setViewportSize(
+                    if (cap == StreamingQualityCap.AUTO) 4096 else cap.maxWidth,
+                    if (cap == StreamingQualityCap.AUTO) 2160 else cap.maxHeight,
+                    false
+                )
                 .setMaxVideoBitrate(Int.MAX_VALUE)
                 .setMaxVideoFrameRate(120)
                 .setExceedVideoConstraintsIfNecessary(true)
@@ -383,18 +393,18 @@ object PlayerManager {
                 .setAllowAudioMixedChannelCountAdaptiveness(true)
                 .setAllowAudioMixedSampleRateAdaptiveness(true)
                 .setAllowAudioMixedDecoderSupportAdaptiveness(true)
-                .build()
+            parameters = builder.build()
         }
         trackSelector = selector
 
         val renderersFactory = UniversalRenderersFactory(ctx, currentDecoderMode)
 
-        // Fast-rebuffer 4K/HD LoadControl: starts quickly after large online seeks (e.g., +30 min)
+        // Fast-rebuffer 4K/HD LoadControl: generous buffer prevents micro-stalls at 2x-4x online speeds
         val loadControl = DefaultLoadControl.Builder()
-            .setTargetBufferBytes(48 * 1024 * 1024)
+            .setTargetBufferBytes(56 * 1024 * 1024)
             .setBufferDurationsMs(
-                12_000, // minBufferMs
-                45_000, // maxBufferMs
+                15_000, // minBufferMs
+                50_000, // maxBufferMs
                 1_200,  // bufferForPlaybackMs
                 2_000   // bufferForPlaybackAfterRebufferMs
             )
@@ -464,6 +474,9 @@ object PlayerManager {
                         durationMs = duration,
                         errorMessage = if (playbackState == Player.STATE_READY) null else it.errorMessage
                     )
+                }
+                if (playbackState == Player.STATE_ENDED) {
+                    appContext?.let { ctx -> handlePlaybackCompleted(ctx) }
                 }
             }
 
@@ -833,6 +846,71 @@ object PlayerManager {
         PlaybackService.notifyVideoActive(context.applicationContext)
     }
 
+    fun setPlaybackCompletionHandler(handler: (Context) -> Unit) {
+        playbackCompletionHandler = handler
+    }
+
+    private fun handlePlaybackCompleted(context: Context) {
+        if (_state.value.repeatMode == 1) {
+            seekTo(0L)
+            if (isVlcActive) {
+                vlcEngine?.play()
+            } else {
+                exoPlayer?.let {
+                    it.playWhenReady = true
+                    it.play()
+                }
+            }
+            return
+        }
+        playbackCompletionHandler?.invoke(context)
+    }
+
+    fun getVideoQueue(): List<VideoQueueItem> = videoQueue
+
+    fun setRepeatMode(mode: Int) {
+        _state.update { it.copy(repeatMode = mode.coerceIn(0, 2)) }
+    }
+
+    fun toggleShuffleMode() {
+        _state.update { it.copy(shuffleEnabled = !it.shuffleEnabled) }
+    }
+
+    fun setStreamingQualityCap(cap: StreamingQualityCap) {
+        _state.update { it.copy(streamingQualityCap = cap) }
+        val sel = trackSelector ?: return
+        applyQualityCapToSelector(sel, audioOnly = _state.value.isAudioOnlyMode, cap = cap)
+    }
+
+    private fun applyQualityCapToSelector(
+        selector: DefaultTrackSelector,
+        audioOnly: Boolean,
+        cap: StreamingQualityCap = _state.value.streamingQualityCap
+    ) {
+        val builder = selector.buildUponParameters()
+            .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+            .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, audioOnly)
+        if (cap == StreamingQualityCap.AUTO) {
+            builder
+                .setMaxVideoSize(4096, 2160)
+                .setViewportSize(4096, 2160, false)
+                .setMaxVideoBitrate(Int.MAX_VALUE)
+        } else {
+            builder
+                .setMaxVideoSize(cap.maxWidth, cap.maxHeight)
+                .setViewportSize(cap.maxWidth, cap.maxHeight, false)
+                .setMaxVideoBitrate(Int.MAX_VALUE)
+        }
+        selector.parameters = builder.build()
+    }
+
+    private fun isAudioMedia(uriString: String, mimeType: String): Boolean {
+        if (mimeType.startsWith("audio/", ignoreCase = true)) return true
+        val ext = uriString.substringBefore('?').substringBefore('#')
+            .substringAfterLast('.', "").lowercase(Locale.ROOT)
+        return ext in setOf("mp3", "m4a", "aac", "flac", "ogg", "opus", "wav", "wma", "amr", "mid", "midi")
+    }
+
     fun setVideoQueue(items: List<VideoQueueItem>, currentUri: String) {
         videoQueue = items
         currentQueueIndex = items.indexOfFirst { it.uri == currentUri }
@@ -852,9 +930,7 @@ object PlayerManager {
             vlcEngine?.setAudioOnlyMode(enabled)
         } else {
             trackSelector?.let { selector ->
-                selector.parameters = selector.buildUponParameters()
-                    .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, enabled)
-                    .build()
+                applyQualityCapToSelector(selector, audioOnly = enabled)
             }
         }
         _state.update { it.copy(isAudioOnlyMode = enabled) }
@@ -863,24 +939,37 @@ object PlayerManager {
         }
     }
 
-    fun playNextVideo(context: Context): Boolean {
+    fun playNextVideo(context: Context, startPositionMs: Long = 0L): Boolean {
         if (videoQueue.isEmpty() || currentQueueIndex < 0) return false
         val nextIdx = currentQueueIndex + 1
         if (nextIdx > videoQueue.lastIndex) return false
-        val next = videoQueue[nextIdx]
-        currentQueueIndex = nextIdx
+        return playQueueIndex(context, nextIdx, startPositionMs)
+    }
+
+    fun playQueueIndex(
+        context: Context,
+        index: Int,
+        startPositionMs: Long = 0L,
+        savedOffsetMs: Long = 0L,
+        restoredExternalSub: ParsedSubtitleTrack? = null
+    ): Boolean {
+        if (index !in videoQueue.indices) return false
+        val item = videoQueue[index]
+        currentQueueIndex = index
         prepareAndPlay(
             context = context,
-            uriString = next.uri,
-            title = next.title,
-            folderName = next.folderName,
-            sizeBytes = next.sizeBytes,
-            mimeType = next.mimeType,
-            isOnline = next.isOnline,
-            startPositionMs = 0L,
-            defaultSpeed = _state.value.playbackSpeed
+            uriString = item.uri,
+            title = item.title,
+            folderName = item.folderName,
+            sizeBytes = item.sizeBytes,
+            mimeType = item.mimeType,
+            isOnline = item.isOnline,
+            startPositionMs = startPositionMs,
+            defaultSpeed = _state.value.playbackSpeed,
+            savedOffsetMs = savedOffsetMs,
+            restoredExternalSub = restoredExternalSub
         )
-        setVideoQueue(videoQueue, next.uri)
+        setVideoQueue(videoQueue, item.uri)
         return true
     }
 
@@ -890,28 +979,14 @@ object PlayerManager {
         }
     }
 
-    fun playPreviousVideo(context: Context): Boolean {
+    fun playPreviousVideo(context: Context, startPositionMs: Long = 0L): Boolean {
         if (getCurrentPositionMs() > 4_000L && (videoQueue.isEmpty() || currentQueueIndex <= 0)) {
             seekTo(0L)
             return true
         }
         if (videoQueue.isEmpty() || currentQueueIndex <= 0) return false
         val prevIdx = currentQueueIndex - 1
-        val prev = videoQueue[prevIdx]
-        currentQueueIndex = prevIdx
-        prepareAndPlay(
-            context = context,
-            uriString = prev.uri,
-            title = prev.title,
-            folderName = prev.folderName,
-            sizeBytes = prev.sizeBytes,
-            mimeType = prev.mimeType,
-            isOnline = prev.isOnline,
-            startPositionMs = 0L,
-            defaultSpeed = _state.value.playbackSpeed
-        )
-        setVideoQueue(videoQueue, prev.uri)
-        return true
+        return playQueueIndex(context, prevIdx, startPositionMs)
     }
 
     fun prepareAndPlay(
@@ -928,7 +1003,8 @@ object PlayerManager {
         savedOffsetMs: Long = 0L,
         restoredExternalSub: ParsedSubtitleTrack? = null,
         startMuted: Boolean = false,
-        startAudioOnly: Boolean = false
+        startAudioOnly: Boolean = false,
+        autoPlay: Boolean = true
     ) {
         MusicPlayerManager.pause()
         val sameMedia = _state.value.currentUri == uriString &&
@@ -982,8 +1058,10 @@ object PlayerManager {
         lastForcedMimeType = detectedMime
         calibrationSession.clear()
         offsetUndoStack.clear()
+        LiveAudioCaptureBuffer.resetSamples()
 
         val isVault = VaultItem.isVaultUri(uriString)
+        val effectiveAudioOnly = !isVault && (startAudioOnly || isAudioMedia(uriString, mimeType))
         _state.update {
             it.copy(
                 currentUri = uriString,
@@ -1013,7 +1091,7 @@ object PlayerManager {
                 useVlcSoftwareEngine = false,
                 playerGeneration = playerGenerationCounter,
                 isMuted = startMuted,
-                isAudioOnlyMode = if (isVault) false else startAudioOnly,
+                isAudioOnlyMode = effectiveAudioOnly,
                 videoQualityTracks = emptyList(),
                 isAutoVideoQuality = true
             )
@@ -1031,24 +1109,12 @@ object PlayerManager {
             player.setMediaItem(mediaItem, startPositionMs.coerceAtLeast(0L))
             player.setPlaybackSpeed(defaultSpeed.coerceIn(0.25f, 4.0f))
             player.volume = if (startMuted) 0f else 1f
-            if (!isVault && startAudioOnly) {
-                trackSelector?.let { selector ->
-                    selector.parameters = selector.buildUponParameters()
-                        .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
-                        .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, true)
-                        .build()
-                }
-            } else {
-                trackSelector?.let { selector ->
-                    selector.parameters = selector.buildUponParameters()
-                        .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
-                        .setTrackTypeDisabled(C.TRACK_TYPE_VIDEO, false)
-                        .build()
-                }
+            trackSelector?.let { selector ->
+                applyQualityCapToSelector(selector, audioOnly = effectiveAudioOnly)
             }
             player.prepare()
-            player.playWhenReady = true
-            if (_state.value.isAudioOnlyMode) {
+            player.playWhenReady = autoPlay
+            if (_state.value.isAudioOnlyMode && autoPlay) {
                 PlaybackService.notifyVideoActive(context.applicationContext)
             }
         }.onFailure { err ->
@@ -1187,6 +1253,7 @@ object PlayerManager {
                 bufferingStallStartedAtMs = 0L
             }
 
+            LiveAudioCaptureBuffer.updatePlaybackPosition(curState.currentUri, pos)
             _state.update {
                 if (it.positionMs != pos || it.durationMs != dur || it.isPlaying != player.isPlaying || it.isBuffering != isBuf) {
                     it.copy(positionMs = pos, durationMs = dur, isPlaying = player.isPlaying, isBuffering = isBuf)
@@ -1385,6 +1452,7 @@ object PlayerManager {
                 return
             }
         }
+        LiveAudioCaptureBuffer.resetSamples()
         player.seekTo(target)
         _state.update { it.copy(positionMs = target) }
     }
